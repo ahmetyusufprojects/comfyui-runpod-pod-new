@@ -227,7 +227,7 @@ jobs:
               assert match and b"ComfyUI WebUI" in preview, preview[:500]
               bundle = urllib.request.urlopen(
                   f"http://127.0.0.1:{port}" + match.group(1).decode(), timeout=3).read()
-              assert "Üretim alanı".encode("utf-8") in bundle
+              assert "Uygulama menüsünü aç".encode("utf-8") in bundle
               assert "İsteğini yaz".encode("utf-8") in bundle
               assert b"Kurucu" in bundle
           password = secrets.token_urlsafe(18)
