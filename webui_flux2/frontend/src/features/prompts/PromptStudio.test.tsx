@@ -32,6 +32,14 @@ describe("Prompt Studio kayıtları ve yeniden bağlanma", () => {
     expect(resolvePromptProfile("auto", { workflow: "video", video_model_instance: "video" })).toBe("minimaxh3");
   });
 
+  it("prompt üst araçlarını kompakt tutar ve genişleyen yazım alanını kaydırılabilir sunar", async () => {
+    const { container } = render(<PromptStudio api={fakeApi()}/>);
+    expect(screen.getByLabelText("Prompt LLM modeli")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Geçmiş" })).toBeInTheDocument();
+    expect(container.querySelector(".prompt-field--wide textarea")).toHaveAttribute("rows", "4");
+    expect(container.querySelector(".prompt-actions")).toBeInTheDocument();
+  });
+
   it("yüklenen kayıtları üretim değerleriyle uygular ve /api/promptlar/sil ile siler", async () => {
     const onApply = vi.fn();
     const api = fakeApi({
@@ -45,6 +53,7 @@ describe("Prompt Studio kayıtları ve yeniden bağlanma", () => {
     });
     render(<PromptStudio api={api} onApply={onApply}/>);
     expect(await screen.findByText("Kare portre")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Geçmiş" }));
     fireEvent.click(screen.getByRole("button", { name: "Uygula" }));
     expect(onApply).toHaveBeenCalledWith(expect.objectContaining({
       positive: "Soft portrait", negative: "blur", model: "krea2", steps: 24, width: 896, height: 1152,

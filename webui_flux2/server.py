@@ -533,7 +533,7 @@ _UI_ENUM = {
 _UI_BOOL = {"ps_bbox_mode", "monitor_auto_refresh", "history_favorites",
             "history_albums", "continuous_generation", "auto_open_result"}
 _UI_NUMBER = {"ps_creativity": (0.2, 1.2), "log_lines": (10, 500),
-              "history_width": (220, 420)}
+              "history_width": (260, 12000)}
 
 
 def _ui_ayar_temizle(ham):
@@ -1135,7 +1135,7 @@ def _llm_kuyruk_isini_calistir(job):
             _aktif_llm["durum"] = "Prompt hazırlanıyor"
             sonuc = llm.uret(req.get("mod"), req.get("metin"),
                              req.get("gorseller") or [], req.get("dil"),
-                             req.get("yaraticilik"), req.get("uzunluk"),
+                             req.get("yaraticilik"), None,
                              sistem_ozel=ayar.get("llm_sistem"),
                              mod_ozel=(ayar.get("llm_mod") or {}).get(req.get("mod")),
                              model_prompt_profile=(req.get("model_prompt_profile")
@@ -1162,7 +1162,9 @@ def _llm_kuyruk_isini_calistir(job):
             if req.get("image2_base64"):
                 gorseller.append({"mime": req.get("image2_mime") or "image/jpeg",
                                   "veri": req["image2_base64"]})
-            uzunluk = ayar.get("llm_prompt_destek_uzunluk", "orta")
+            # Prompt content follows the model-specific system instruction;
+            # the old short/medium/long user setting must not cap its output.
+            uzunluk = None
             yaraticilik = ayar.get("llm_prompt_destek_yaraticilik", 0.7)
             sonuc = llm.uret(
                 mod, metin, gorseller, "en", yaraticilik, uzunluk,

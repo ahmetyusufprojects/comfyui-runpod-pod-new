@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { InstallerWorkspace, type InstallerApi } from "./InstallerWorkspace";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); window.localStorage.clear(); });
@@ -151,6 +151,19 @@ describe("React kurucu alanı", () => {
     fireEvent.click(screen.getByRole("button", { name: "Genel ayarlar" }));
     fireEvent.click(await screen.findByRole("button", { name: "Sistem" }));
     expect(await screen.findByText("Kanal: beta")).toBeInTheDocument();
+  });
+
+  it("kullanılmayan sistem alt sekmesini kaldırır ve ayrı Sistem araçlarını korur", async () => {
+    const api = fakeApi();
+    render(<InstallerWorkspace api={api}/>);
+    await screen.findByRole("heading", { name: "Kurulum ve sistem yönetimi" });
+    fireEvent.click(screen.getByRole("button", { name: "Genel ayarlar" }));
+    const categories = within(screen.getByRole("navigation", { name: "Ayar kategorileri" }));
+    expect(categories.getByRole("button", { name: "Başlangıç" })).toBeInTheDocument();
+    expect(categories.getByRole("button", { name: "LoRA" })).toBeInTheDocument();
+    expect(categories.queryByRole("button", { name: "Genel" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Sistem" }));
+    expect(await screen.findByRole("heading", { name: "Sistem araçları" })).toBeInTheDocument();
   });
 
   it("R2 geri yüklemede yerel yükleme tokenını yeniden kullanmaz", async () => {

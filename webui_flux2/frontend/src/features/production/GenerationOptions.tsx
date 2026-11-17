@@ -63,6 +63,8 @@ export interface GenerationOptionsProps {
   llmModels: GenerationModelOption[];
   loras: GenerationLoraOption[];
   referenceCount: number;
+  negativePrompt: string;
+  onNegativePromptChange: (prompt: string) => void;
   open: boolean;
   onClose: () => void;
 }
@@ -84,7 +86,7 @@ function Toggle({ label, checked, onChange, hint }: { label: string; checked: bo
   return <label className="generation-options__toggle"><input type="checkbox" checked={checked} onChange={event => onChange(event.target.checked)} /><span><b>{label}</b>{hint && <small>{hint}</small>}</span></label>;
 }
 
-export function GenerationOptions({ value, onChange, imageModels, videoModels, llmModels, loras, referenceCount, open, onClose }: GenerationOptionsProps) {
+export function GenerationOptions({ value, onChange, imageModels, videoModels, llmModels, loras, referenceCount, negativePrompt, onNegativePromptChange, open, onClose }: GenerationOptionsProps) {
   const patch = <K extends keyof GenerationOptionsValue>(key: K, next: GenerationOptionsValue[K]) => onChange({ [key]: next } as Pick<GenerationOptionsValue, K>);
   const preset = (name: string) => {
     const found = RESOLUTIONS.find(item => item[0] === name);
@@ -152,6 +154,7 @@ export function GenerationOptions({ value, onChange, imageModels, videoModels, l
 
         <section className="generation-options__section" aria-labelledby="go-prompt-title">
           <h3 id="go-prompt-title">Prompt desteği</h3>
+          <Field label="Negatif prompt" hint="İsteğe bağlı; istenmeyen öğeleri belirtir."><textarea aria-label="Negatif prompt" rows={3} maxLength={2000} value={negativePrompt} onChange={event => onNegativePromptChange(event.target.value)} placeholder="İstenmeyen öğeleri yaz…"/></Field>
           <Toggle label="Promptu iyileştir" checked={value.promptAssist} onChange={next => patch("promptAssist", next)}/>
           <Toggle label="Mevcut promptu düzenle" checked={value.promptEdit} onChange={next => patch("promptEdit", next)}/>
           {value.promptAssist && <Toggle label="Her görselde yeniden iyileştir" checked={value.promptRepeat} onChange={next => patch("promptRepeat", next)}/>}

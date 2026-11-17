@@ -1,5 +1,8 @@
-import { useEffect, useRef, useState, type ClipboardEvent } from "react";
-import { ArrowUp, Check, LoaderCircle, X } from "lucide-react";
+import { useOverlayScrollLock, useSwipeToClose } from "../../ui/overlay";
+import { useWorkspaceActive } from "../../ui/WorkspaceShell";
+import { WorkspaceHeader } from "../../ui/WorkspaceShell";
+import { useCallback, useEffect, useRef, useState, type ClipboardEvent } from "react";
+import { ArrowUp, Check, LoaderCircle, RefreshCw, X } from "lucide-react";
 import type { JsonRecord, ProductionApi } from "../../lib/api/client";
 import "./PromptStudio.css";
 
@@ -46,6 +49,8 @@ type HistoryEntry = PromptResult & { id: string; yildiz?: boolean; tarih?: strin
 type LlmOption = { id: string; ad: string; hazir?: boolean };
 type JobStatus = "queued" | "running" | "stopping" | "done" | "error" | "cancelled";
 type ActiveJob = { id: string; status: JobStatus; message: string };
+type LlmStatus = { canli?: boolean; saglik?: string; pid?: number; ctx?: number; ngl?: number; yukleme_ms?: number; uretim_suruyor?: boolean };
+type RuntimeStatus = { llm?: LlmStatus; vram_bos_mb?: number | null; uretim_suruyor?: boolean };
 
 interface Props {
   api: ProductionApi;
@@ -55,6 +60,8 @@ interface Props {
   onApply?: (result: PromptResult) => void;
   onQuickGenerate?: (result: PromptResult, refs: File[]) => void;
   presetDefaults?: PromptPresetDefaults;
+  editContext?: string;
+  onEditContextChange?: (context: string) => void;
 }
 
 const PROFILE_OPTIONS: Array<[PromptProfile, string]> = [
@@ -120,13 +127,16 @@ function buildRequest(item: PendingPrompt, profile: PromptProfile, llmModel: str
   };
 }
 
-export function PromptStudio({ api, initialPrompt = "", initialNegative = "", editMode = false, onApply, onQuickGenerate, presetDefaults }: Props) {
+export function PromptStudio({ api, initialPrompt = "", initialNegative = "", editMode = false, onApply, onQuickGenerate, presetDefaults, editContext: suppliedEditContext = "", onEditContextChange }: Props) {
   const [mode, setMode] = useState<PromptMode>(editMode ? "duzenle" : "fikir");
   const [profile, setProfile] = useState<PromptProfile>(() => PROFILE_OPTIONS.some(([value]) => value === readPreference("ps_prompt_profile")) ? readPreference("ps_prompt_profile") as PromptProfile : "auto");
   const [language, setLanguage] = useState("en");
   const [creativity, setCreativity] = useState(0.7);
   const [repeat, setRepeat] = useState(1);
   const [llms, setLlms] = useState<LlmOption[]>([]);
+  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus>({});
+  const [preloadJob, setPreloadJob] = useState<ActiveJob | null>(null);
+  const [preloadBusy, setPreloadBusy] = useState(false);
   const [llmModel, setLlmModel] = useState(() => readPreference("ps_llm_model"));
   const [bbox, setBbox] = useState(() => readPreference("ps_flux3_bbox") === "true");
   const [draft, setDraft] = useState("");
@@ -143,6 +153,7 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
   const [negative, setNegative] = useState(initialNegative);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [historySearch, setHistorySearch] = useState("");
+  const [historyPage, setHistoryPage] = useState(1);
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [error, setError] = useState("");
@@ -152,10 +163,11 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
   const [presets, setPresets] = useState<SavedPromptPreset[]>([]);
   const [presetsLoading, setPresetsLoading] = useState(false);
   const [presetError, setPresetError] = useState("");
-  const [editContext, setEditContext] = useState("");
-  const editContextRef = useRef("");
+  const [editContext, setEditContext] = useState(suppliedEditContext);
+  const editContextRef = useRef(suppliedEditContext);
   const fileInputs = useRef<Array<HTMLInputElement | null>>([]);
   const reconnectRef = useRef(false);
+  const preloadStorageKey = useRef("");
 
   const loadPresets = async () => {
     setPresetsLoading(true);
@@ -189,11 +201,31 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
     }
   };
 
+  const refreshModelStatus = useCallback(async () => {
+    const data = await api.get<JsonRecord>("/api/durum");
+    const models = Array.isArray(data.llm_models) ? data.llm_models as LlmOption[] : [];
+    setRuntimeStatus({ llm: data.llm as LlmStatus | undefined, vram_bos_mb: typeof data.vram_bos_mb === "number" ? data.vram_bos_mb : null, uretim_suruyor: data.uretim_suruyor === true });
+    setLlms(models);
+    setLlmModel((current) => models.some((item) => item.id === current) ? current : models.find((item) => item.hazir)?.id || models[0]?.id || "");
+  }, [api]);
+
   useEffect(() => {
     setMode(editMode ? "duzenle" : "fikir");
-    setEditContext("");
-    editContextRef.current = "";
+    if (!editMode) {
+      setEditContext("");
+      editContextRef.current = "";
+      onEditContextChange?.("");
+    } else {
+      setEditContext(suppliedEditContext);
+      editContextRef.current = suppliedEditContext;
+    }
   }, [editMode]);
+
+  useEffect(() => {
+    if (!editMode || editContextRef.current === suppliedEditContext) return;
+    editContextRef.current = suppliedEditContext;
+    setEditContext(suppliedEditContext);
+  }, [editMode, suppliedEditContext]);
 
   useEffect(() => { setNegative(initialNegative); }, [initialNegative]);
 
@@ -207,14 +239,9 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
 
   useEffect(() => {
     let alive = true;
-    api.get<JsonRecord>("/api/durum").then((data) => {
-      if (!alive) return;
-      const models = Array.isArray(data.llm_models) ? data.llm_models as LlmOption[] : [];
-      setLlms(models);
-      setLlmModel((current) => models.some((item) => item.id === current) ? current : models.find((item) => item.hazir)?.id || models[0]?.id || "");
-    }).catch((reason: unknown) => { if (alive) setError(reason instanceof Error ? reason.message : "LLM modelleri yüklenemedi."); });
+    refreshModelStatus().catch((reason: unknown) => { if (alive) setError(reason instanceof Error ? reason.message : "LLM modelleri yüklenemedi."); });
     return () => { alive = false; };
-  }, [api]);
+  }, [refreshModelStatus]);
 
   const loadHistory = async (query = historySearch) => {
     setHistoryLoading(true);
@@ -231,6 +258,92 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
 
   useEffect(() => { void loadHistory(""); }, [api]);
   useEffect(() => { void loadPresets(); }, [api]);
+
+  useEffect(() => {
+    let alive = true;
+    const reconnectPreload = async () => {
+      try {
+        const me = await api.me();
+        const username = String(me.kullanici ?? "");
+        if (!username) return;
+        const key = `llm_is_llm_preload_${username}`;
+        preloadStorageKey.current = key;
+        const data = await api.get<JsonRecord>("/api/isler");
+        if (!alive) return;
+        const jobs = Array.isArray(data.isler) ? data.isler as JsonRecord[] : [];
+        const active = jobs.filter((job) => job.tur === "llm_preload" && (job.durum === "kuyrukta" || job.durum === "calisiyor"));
+        let saved = "";
+        try { saved = localStorage.getItem(key) ?? ""; } catch { /* storage may be disabled */ }
+        const found = (saved && active.find((job) => job.is_id === saved)) || active.at(-1);
+        if (typeof found?.is_id !== "string") return;
+        try { localStorage.setItem(key, found.is_id); } catch { /* storage may be disabled */ }
+        setPreloadJob({ id: found.is_id, status: toJobStatus(found.durum), message: "Önceden başlatılan model hazırlığı izleniyor" });
+      } catch { /* A status reconnect is best effort; the Prompt Studio remains usable. */ }
+    };
+    void reconnectPreload();
+    return () => { alive = false; };
+  }, [api]);
+
+  useEffect(() => {
+    if (!preloadJob || !["queued", "running", "stopping"].includes(preloadJob.status)) return;
+    let alive = true;
+    let timer: number | undefined;
+    const poll = async () => {
+      try {
+        const data = await api.get<JsonRecord>(`/api/is/${encodeURIComponent(preloadJob.id)}`);
+        if (!alive) return;
+        const state = toJobStatus(data.durum);
+        const progress = data.ilerleme && typeof data.ilerleme === "object" ? data.ilerleme as JsonRecord : {};
+        if (state === "done" || state === "error" || state === "cancelled") {
+          setStatus(state === "done" ? "LLM modeli hazır." : state === "cancelled" ? "Model hazırlama durduruldu." : String(data.hata ?? "Model hazırlanamadı."));
+          setPreloadJob(null);
+          try { if (preloadStorageKey.current) localStorage.removeItem(preloadStorageKey.current); } catch { /* storage may be disabled */ }
+          if (state === "done") await refreshModelStatus();
+          return;
+        }
+        setPreloadJob((job) => job?.id === preloadJob.id ? {
+          ...job,
+          status: state,
+          message: String(progress.calisan ?? (state === "queued" ? `LLM kuyruğunda${data.sira ? ` · sıra ${data.sira}` : ""}` : "LLM modeli hazırlanıyor")),
+        } : job);
+      } catch (reason) {
+        if (!alive) return;
+        setError(reason instanceof Error ? reason.message : "Model hazırlama durumu okunamadı.");
+      } finally {
+        if (alive) timer = window.setTimeout(() => void poll(), 850);
+      }
+    };
+    void poll();
+    return () => { alive = false; if (timer) window.clearTimeout(timer); };
+  }, [api, preloadJob?.id, preloadJob?.status, refreshModelStatus]);
+
+  const prepareModel = async () => {
+    setPreloadBusy(true);
+    setError("");
+    try {
+      const queued = await api.post<JsonRecord>("/api/llm/hazirla", { llm_model: llmModel || undefined });
+      if (typeof queued.is_id !== "string") throw new Error(String(queued.hata ?? "Model hazırlama işi başlatılamadı."));
+      try {
+        const me = await api.me();
+        const username = String(me.kullanici ?? "");
+        if (username) {
+          preloadStorageKey.current = `llm_is_llm_preload_${username}`;
+          localStorage.setItem(preloadStorageKey.current, queued.is_id);
+        }
+      } catch { /* A local reconnect hint is optional. */ }
+      setPreloadJob({ id: queued.is_id, status: "queued", message: queued.sira ? `Model hazırlama kuyruğunda · sıra ${queued.sira}` : "Model hazırlama kuyruğunda" });
+      setStatus("Model hazırlama kuyruğa alındı.");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Model hazırlama başlatılamadı.");
+    } finally { setPreloadBusy(false); }
+  };
+
+  const cancelPreload = async () => {
+    if (!preloadJob) return;
+    setPreloadJob({ ...preloadJob, status: "stopping", message: "Durdurma isteği gönderiliyor…" });
+    try { await api.post("/api/is/iptal", { is_id: preloadJob.id }); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "Model hazırlama durdurulamadı."); }
+  };
 
   useEffect(() => {
     let alive = true;
@@ -336,7 +449,7 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
     runner.current = true;
     setQueueRunning(true);
     setError("");
-    let currentEditContext = editContextRef.current;
+    let currentEditContext = editContextRef.current || suppliedEditContext;
     let currentPrompt = initialPrompt;
     let username = "";
     try { username = String((await api.me()).kullanici ?? ""); } catch { /* queue still works if identity lookup is unavailable */ }
@@ -363,6 +476,7 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
             currentPrompt = nextResult.positive;
             editContextRef.current = currentEditContext;
             setEditContext(currentEditContext);
+            onEditContextChange?.(currentEditContext);
             onApply?.(nextResult);
           }
           setStatus("Prompt hazır.");
@@ -444,11 +558,13 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
   const toggleFavorite = async (entry: HistoryEntry) => {
     try {
       await api.post("/api/prompt-gecmisi/yildiz", { id: entry.id, yildiz: !entry.yildiz });
+      setHistoryPage(1);
       await loadHistory();
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Yıldız değiştirilemedi."); }
   };
 
   const deleteHistory = async (entry: HistoryEntry) => {
+    if (!window.confirm("Bu prompt kaydı silinsin mi?")) return;
     try {
       await api.post("/api/prompt-gecmisi/sil", { id: entry.id });
       setHistory((current) => current.filter((item) => item.id !== entry.id));
@@ -461,6 +577,7 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
     try {
       await api.post("/api/prompt-gecmisi/temizle", {});
       setHistory([]);
+      setHistoryPage(1);
       setStatus("Prompt geçmişi temizlendi.");
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Geçmiş temizlenemedi."); }
   };
@@ -490,6 +607,18 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
     } catch (reason) { setSaveStatus(reason instanceof Error ? reason.message : "Prompt kaydedilemedi."); }
   };
 
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const active = useWorkspaceActive("studio");
+  useOverlayScrollLock(historyOpen && active, "(max-width: 540px)");
+  const swipeHistory = useSwipeToClose(() => setHistoryOpen(false));
+  const historyItems = history.filter((item) => !favoritesOnly || item.yildiz);
+  const historyPerPage = 12;
+  const historyPageCount = Math.max(1, Math.ceil(historyItems.length / historyPerPage));
+  const visibleHistory = historyItems.slice((Math.min(historyPage, historyPageCount) - 1) * historyPerPage, Math.min(historyPage, historyPageCount) * historyPerPage);
+  useEffect(() => {
+    if (historyPage > historyPageCount) setHistoryPage(historyPageCount);
+  }, [historyPage, historyPageCount]);
+
   const copyResult = async () => {
     if (!result) return;
     try {
@@ -498,12 +627,16 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
     } catch { setError("Panoya kopyalama izni verilmedi."); }
   };
 
-  return <section className="prompt-studio" aria-labelledby="prompt-studio-title">
-    <header className="prompt-studio__header"><div><p className="eyebrow">YAZI VE REFERANSLARLA</p><h1 id="prompt-studio-title">Prompt stüdyosu</h1><p>Model seç, isteğini sıraya koy ve sonuçları geçmişinden yeniden kullan.</p></div>
-      <label className="prompt-studio__model"><span>LLM modeli</span><select aria-label="Prompt LLM modeli" value={llmModel} onChange={(event) => setLlmModel(event.target.value)}>
-        {!llms.length && <option value="">Model bilgisi yükleniyor</option>}{llms.map((item) => <option key={item.id} value={item.id}>{item.ad}{item.hazir ? "" : " · kurulu değil"}</option>)}
-      </select></label>
-    </header>
+  return <section className="prompt-studio" aria-label="Prompt stüdyosu">
+    <WorkspaceHeader section="studio"><button type="button" onClick={() => setHistoryOpen(true)}>Geçmiş</button><select aria-label="Prompt LLM modeli" value={llmModel} onChange={(event) => setLlmModel(event.target.value)}>{!llms.length && <option value="">Model bilgisi yükleniyor</option>}{llms.map(item => <option key={item.id} value={item.id}>{item.ad}{item.hazir ? "" : " · kurulu değil"}</option>)}</select></WorkspaceHeader>
+    <div className="prompt-studio__model-tools">
+        <div className="prompt-model-status" role="status" aria-live="polite">
+          <span>{runtimeStatus.llm?.canli ? `LLM açık${runtimeStatus.llm.saglik ? ` · ${runtimeStatus.llm.saglik}` : ""}` : "LLM kapalı"}{runtimeStatus.llm?.ctx ? ` · bağlam ${runtimeStatus.llm.ctx}` : ""}{runtimeStatus.llm?.ngl !== undefined ? ` · GPU katmanı ${runtimeStatus.llm.ngl}` : ""}{runtimeStatus.vram_bos_mb != null ? ` · ${runtimeStatus.vram_bos_mb} MB boş VRAM` : ""}{runtimeStatus.llm?.yukleme_ms ? ` · son yükleme ${(runtimeStatus.llm.yukleme_ms / 1000).toFixed(1)} sn` : ""}</span>
+          <button className="prompt-icon-btn" type="button" aria-label="LLM durumunu yenile" onClick={() => void refreshModelStatus().catch((reason) => setError(reason instanceof Error ? reason.message : "LLM durumu okunamadı."))}><RefreshCw size={14}/></button>
+          {preloadJob ? <button className="prompt-secondary" type="button" onClick={() => void cancelPreload()} disabled={preloadJob.status === "stopping"}><X size={14}/> Model hazırlığını durdur</button> : <button className="prompt-secondary" type="button" onClick={() => void prepareModel()} disabled={preloadBusy || runtimeStatus.llm?.saglik === "ok" || runtimeStatus.llm?.uretim_suruyor === true || runtimeStatus.uretim_suruyor === true || !llmModel}>{preloadBusy ? "Hazırlanıyor…" : runtimeStatus.llm?.saglik === "ok" ? "Model hazır" : "Modeli hazırla"}</button>}
+        </div>
+        {preloadJob && <p className="prompt-model-job" role="status"><LoaderCircle size={13} className="prompt-spinner"/>{preloadJob.message}</p>}
+      </div>
 
     <div className="prompt-studio__layout">
       <main className="prompt-studio__editor">
@@ -558,7 +691,7 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
         </section>}
       </main>
 
-      <aside className="prompt-history" aria-label="Kayıtlar ve prompt geçmişi">
+      <aside {...swipeHistory} className={`prompt-history${historyOpen ? " prompt-history--open" : ""}`} aria-label="Kayıtlar ve prompt geçmişi" aria-hidden={!historyOpen} inert={!historyOpen}><div className="prompt-history-toolbar"><button type="button" className="prompt-icon-btn" onClick={() => setHistoryOpen(false)} aria-label="Geçmişi kapat"><X size={17}/></button><input className="prompt-history__search" value={historySearch} onChange={(event) => { setHistorySearch(event.target.value); setHistoryPage(1); void loadHistory(event.target.value); }} placeholder="Prompt ara…" aria-label="Prompt geçmişinde ara"/><button type="button" className="prompt-icon-btn" aria-label="Yalnızca favoriler" aria-pressed={favoritesOnly} onClick={() => { setFavoritesOnly(value => !value); setHistoryPage(1); }}>{favoritesOnly ? "★" : "☆"}</button><button type="button" className="prompt-icon-btn" aria-label="Tüm geçmişi sil" onClick={() => void clearHistory()}>×</button></div>
         <section className="prompt-saved-presets" aria-label="Kayıtlı promptlar">
           <div className="prompt-history__head"><div><p className="eyebrow">KAYITLAR</p><h2>Hazır promptlar</h2></div><button className="prompt-icon-btn" onClick={() => void loadPresets()} aria-label="Kayıtlı promptları yenile" disabled={presetsLoading}><LoaderCircle size={14} className={presetsLoading ? "prompt-spinner" : ""}/></button></div>
           {presetError && <p className="prompt-error" role="alert">{presetError}</p>}
@@ -571,18 +704,17 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
           </article>)}</div>
         </section>
         <div className="prompt-history__head"><div><p className="eyebrow">GEÇMİŞ</p><h2>Son promptlar</h2></div><button className="prompt-icon-btn" onClick={() => void loadHistory()} aria-label="Prompt geçmişini yenile" disabled={historyLoading}><LoaderCircle size={14} className={historyLoading ? "prompt-spinner" : ""}/></button></div>
-        <input className="prompt-history__search" value={historySearch} onChange={(event) => { setHistorySearch(event.target.value); void loadHistory(event.target.value); }} placeholder="Prompt geçmişinde ara…" aria-label="Prompt geçmişinde ara"/>
-        <div className="prompt-history__filters"><button className={favoritesOnly ? "is-active" : ""} onClick={() => setFavoritesOnly((value) => !value)}>☆ Favoriler</button><button onClick={() => void clearHistory()}>× Tümünü sil</button></div>
         <div className="prompt-history__list" aria-live="polite">
           {historyLoading && <p className="prompt-history__empty">Geçmiş yükleniyor…</p>}
-          {!historyLoading && history.filter((item) => !favoritesOnly || item.yildiz).length === 0 && <p className="prompt-history__empty">{favoritesOnly ? "Favori prompt yok." : "Henüz prompt kaydı yok."}</p>}
-          {history.filter((item) => !favoritesOnly || item.yildiz).map((entry) => <article className="prompt-history-item" key={entry.id}>
+          {!historyLoading && historyItems.length === 0 && <p className="prompt-history__empty">{favoritesOnly ? "Favori prompt yok." : "Henüz prompt kaydı yok."}</p>}
+          {visibleHistory.map((entry) => <article className="prompt-history-item" key={entry.id}>
             <div className="prompt-history-item__meta"><span>{entry.tarih?.replace("T", " ") ?? entry.mod ?? "Prompt"}</span><div><button className="prompt-icon-btn" onClick={() => void toggleFavorite(entry)} aria-label={entry.yildiz ? "Favoriden çıkar" : "Favoriye ekle"}>{entry.yildiz ? "★" : "☆"}</button><button className="prompt-icon-btn" onClick={() => void deleteHistory(entry)} aria-label="Geçmiş kaydını sil">×</button></div></div>
             <button className="prompt-history-item__open" onClick={() => { setResult(entry); setNegative(String(entry.negative ?? "")); }}>{entry.positive || entry.caption_tr || entry.metin || "Prompt"}</button>
-            <details className="prompt-details"><summary>İstek ve üretim bilgileri</summary><dl>{([ ["İstek", entry.metin], ["Mod", entry.mod], ["Sistem yönergesi", entry.model_prompt_profile], ["Referans görsel", entry.gorsel_sayisi], ["Süre", entry.sure_ms ? `${(Number(entry.sure_ms) / 1000).toFixed(1)} sn` : ""], ["Token", entry.token], ["Token/sn", entry.tok_s], ["Bağlam", entry.ctx], ["Model yükleme", entry.yukleme_ms ? `${(Number(entry.yukleme_ms) / 1000).toFixed(1)} sn` : ""], ["Deneme", entry.deneme] ] as Array<[string, unknown]>).filter(([, value]) => value !== undefined && value !== null && value !== "").map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{String(value)}</dd></div>)}</dl></details>
+            <details className="prompt-details"><summary>İstek ve üretim bilgileri</summary><dl>{([ ["İstek", entry.metin], ["Mod", entry.mod], ["Dil", entry.dil], ["Sistem yönergesi", entry.model_prompt_profile], ["BBox", entry.bbox_mode ? "Açık" : ""], ["Yaratıcılık", entry.yaraticilik], ["Uzunluk", entry.uzunluk], ["Referans görsel", entry.gorsel_sayisi], ["Süre", entry.sure_ms ? `${(Number(entry.sure_ms) / 1000).toFixed(1)} sn` : ""], ["Token", entry.token], ["Token/sn", entry.tok_s], ["Prompt token", entry.prompt_token], ["Bağlam", entry.ctx], ["Model yükleme", entry.yukleme_ms ? `${(Number(entry.yukleme_ms) / 1000).toFixed(1)} sn` : ""], ["Deneme", entry.deneme] ] as Array<[string, unknown]>).filter(([, value]) => value !== undefined && value !== null && value !== "").map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{String(value)}</dd></div>)}</dl>{entry.positive && <><h3>Prompt (EN)</h3><p>{entry.positive}</p></>}{entry.positive_tr && <><h3>Prompt (TR)</h3><p>{entry.positive_tr}</p></>}{entry.negative && <><h3>Negatif prompt</h3><p>{entry.negative}</p></>}{entry.caption_tr && <p>{entry.caption_tr}</p>}{!!entry.tags?.length && <p>{entry.tags.join(" · ")}</p>}</details>
             <button className="prompt-history-item__apply" onClick={() => applyResult(entry)}>{editMode ? "Düzenleme alanına uygula" : "Üretime aktar"}</button>
           </article>)}
         </div>
+        {historyPageCount > 1 && <nav className="prompt-history__pages" aria-label="Prompt geçmişi sayfaları"><button className="prompt-secondary" type="button" aria-label="Önceki prompt geçmişi sayfası" disabled={historyPage <= 1} onClick={() => setHistoryPage((page) => Math.max(1, page - 1))}>‹</button><span>{Math.min(historyPage, historyPageCount)} / {historyPageCount}</span><button className="prompt-secondary" type="button" aria-label="Sonraki prompt geçmişi sayfası" disabled={historyPage >= historyPageCount} onClick={() => setHistoryPage((page) => Math.min(historyPageCount, page + 1))}>›</button></nav>}
       </aside>
     </div>
   </section>;

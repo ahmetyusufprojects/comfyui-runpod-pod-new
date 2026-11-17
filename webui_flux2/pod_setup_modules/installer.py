@@ -62,11 +62,18 @@ def start_order(groups):
 
 
 def move(group, direction):
-    if direction not in ("yukari", "asagi"):
+    if direction not in ("yukari", "asagi", "sonraki"):
         raise ValueError("Bilinmeyen sıra yönü.")
     with _ctx._lock:
         if group not in _ctx._queue:
             raise RuntimeError("Yalnızca bekleyen modellerin sırası değiştirilebilir.")
+        if direction == "sonraki":
+            required = [item for item in _ctx._bagimlilik_sirasi(group)
+                        if item in _ctx._queue]
+            block = [item for item in required if item != group] + [group]
+            _ctx._queue[:] = [item for item in _ctx._queue if item not in block]
+            _ctx._queue[0:0] = block
+            return
         index = _ctx._queue.index(group)
         destination = index + (-1 if direction == "yukari" else 1)
         if 0 <= destination < len(_ctx._queue):

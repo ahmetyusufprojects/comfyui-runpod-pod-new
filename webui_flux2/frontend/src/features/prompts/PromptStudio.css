@@ -1,11 +1,20 @@
-.prompt-studio { width: min(100%, 1420px); margin: 0 auto; padding: 26px clamp(14px, 3vw, 34px) 40px; color: #eef1f7; }
-.prompt-studio__header { display:flex; align-items:flex-end; justify-content:space-between; gap:20px; margin-bottom:18px; }
-.prompt-studio__header h1 { margin:0 0 6px; font-size:clamp(21px,2.5vw,28px); letter-spacing:-.035em; }
-.prompt-studio__header p:not(.eyebrow) { margin:0; color:#8993a5; font-size:12px; }
-.prompt-studio__model { width:min(300px,42%); display:grid; gap:5px; color:#929bad; font-size:10px; }
+.prompt-studio { width: min(100%, 1420px); margin: 0 auto; padding: 16px clamp(14px, 3vw, 34px) 40px; color: #eef1f7; }
+.prompt-studio__header { display:flex; align-items:center; justify-content:space-between; gap:14px; margin-bottom:12px; }
+.prompt-studio__header>div:first-child { min-width:0; }
+.prompt-studio__header .eyebrow,.prompt-studio__header p:not(.eyebrow) { display:none; }
+.prompt-studio__header h1 { margin:0; font-size:16px; letter-spacing:-.025em; }
+.prompt-studio__model { width:min(280px,48%); display:grid; gap:3px; color:#929bad; font-size:9px; }
+.prompt-studio__model-tools { width:min(460px,52%); min-width:250px; display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:7px; }
+.prompt-model-status { min-width:0; display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:5px; color:#8f9aae; font-size:8px; }
+.prompt-model-status>span { min-width:0; max-width:160px; overflow:hidden; flex:1; line-height:1.35; text-overflow:ellipsis; white-space:nowrap; }
+.prompt-model-status .prompt-icon-btn { width:28px; height:28px; }
+.prompt-model-status .prompt-secondary { min-height:29px; font-size:9px; }
+.prompt-model-job { display:flex; align-items:center; gap:6px; margin:0; color:#aab8ff; font-size:9px; }
 .prompt-studio select,.prompt-studio input,.prompt-studio textarea { min-width:0; color:#e8ebf2; background:#0d1118; border:1px solid #303848; border-radius:8px; font:inherit; }
 .prompt-studio select,.prompt-studio input { min-height:36px; padding:0 10px; }
 .prompt-studio textarea { width:100%; padding:10px; resize:vertical; line-height:1.55; }
+.prompt-card .prompt-field--wide textarea { min-height:88px; max-height:calc(100dvh - 250px); overflow-y:auto; transition:min-height .18s ease; }
+.prompt-card .prompt-field--wide textarea:focus { min-height:min(38vh,300px); }
 .prompt-studio select:focus-visible,.prompt-studio input:focus-visible,.prompt-studio textarea:focus-visible { outline:2px solid #aab8ff; outline-offset:2px; }
 .prompt-studio__layout { display:grid; grid-template-columns:minmax(0,1fr) 300px; gap:15px; align-items:start; }
 .prompt-studio__editor { min-width:0; display:grid; gap:12px; }
@@ -37,7 +46,7 @@
 .prompt-check input { width:16px; height:16px; min-height:0; accent-color:#aab8ff; }
 .prompt-check span { display:grid; gap:3px; font-size:10px; }
 .prompt-check small { color:#8791a4; font-size:9px; }
-.prompt-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+.prompt-actions { position:sticky; bottom:0; z-index:2; display:flex; flex-wrap:wrap; gap:8px; margin:12px -1px -1px; padding:8px 1px max(2px,env(safe-area-inset-bottom)); background:linear-gradient(180deg,#11151de8,#11151d 24%); }
 .prompt-primary,.prompt-secondary,.prompt-history__filters button,.prompt-history-item__apply { min-height:34px; display:inline-flex; align-items:center; justify-content:center; gap:7px; padding:0 11px; color:#e2e6ee; background:#1b202a; border:1px solid #333b4b; border-radius:8px; cursor:pointer; font-size:10px; font-weight:650; }
 .prompt-primary { color:#0d1120; background:#aab8ff; border-color:#aab8ff; }
 .prompt-primary:hover { background:#bdc8ff; }
@@ -89,8 +98,15 @@
 .prompt-history-item__meta .prompt-icon-btn { width:25px; height:25px; }
 .prompt-history-item__open { width:100%; display:-webkit-box; overflow:hidden; margin:3px 0 7px; padding:0; color:#cbd1dc; background:transparent; border:0; text-align:left; cursor:pointer; font-size:10px; line-height:1.45; -webkit-box-orient:vertical; -webkit-line-clamp:3; }
 .prompt-history-item__apply { min-height:27px; width:100%; font-size:9px; }
+.prompt-history__pages { display:flex; align-items:center; justify-content:center; gap:9px; padding-top:8px; color:#8791a4; font-size:9px; }
+.prompt-history__pages button { min-width:32px; min-height:30px; padding:0 8px; }
+.prompt-details h3 { margin:9px 0 2px; color:#aeb8ca; font-size:9px; }
 .prompt-spinner { animation:prompt-spin .9s linear infinite; }
 @keyframes prompt-spin { to { transform:rotate(360deg); } }
 @media (max-width: 900px) { .prompt-studio__layout { grid-template-columns:minmax(0,1fr) 250px; } }
-@media (max-width: 680px) { .prompt-studio { padding:18px 12px 28px; } .prompt-studio__header { align-items:stretch; flex-direction:column; gap:12px; } .prompt-studio__model { width:100%; } .prompt-studio__layout { grid-template-columns:minmax(0,1fr); } .prompt-history { position:static; max-height:420px; } .prompt-card,.prompt-queue,.prompt-result,.prompt-history { padding:12px; } }
+@media (max-width: 680px) { .prompt-studio { padding:12px 12px 28px; } .prompt-studio__header { align-items:center; flex-wrap:wrap; gap:8px 12px; } .prompt-studio__header h1 { font-size:14px; } .prompt-studio__model-tools { width:auto; min-width:0; flex:1; grid-template-columns:minmax(0,1fr); } .prompt-studio__model { width:100%; } .prompt-model-status { justify-content:flex-start; } .prompt-studio__layout { grid-template-columns:minmax(0,1fr); } .prompt-history { position:static; max-height:420px; } .prompt-card,.prompt-queue,.prompt-result,.prompt-history { padding:12px; } .prompt-card .prompt-field--wide textarea:focus { min-height:min(36vh,260px); } }
 @media (max-width: 430px) { .prompt-fields,.prompt-ref-grid { grid-template-columns:1fr; } .prompt-options { grid-template-columns:1fr 1fr; } .prompt-options label:last-child { grid-column:1/-1; } .prompt-actions>* { flex:1; } }
+.prompt-history-toolbar { display:flex; align-items:center; flex:none; gap:5px; padding-bottom:10px; }
+.prompt-history-toolbar .prompt-history__search { flex:1; min-width:0; margin:0; }
+.prompt-history-toolbar .prompt-icon-btn { flex:none; }
+@media(max-width:540px) { .workspace-shell .prompt-history { inset:0; width:100%; max-width:none; z-index:65; } }

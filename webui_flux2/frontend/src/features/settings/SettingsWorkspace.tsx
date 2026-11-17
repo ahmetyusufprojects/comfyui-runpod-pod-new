@@ -1,6 +1,8 @@
+import { WorkspaceHeader } from "../../ui/WorkspaceShell";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, KeyRound, LoaderCircle, RefreshCw, Save, Shield, SlidersHorizontal } from "lucide-react";
 import type { JsonRecord, ProductionApi } from "../../lib/api/client";
+import { PasswordInput } from "../../ui/PasswordInput";
 
 type Tab = "general" | "llm" | "prompts" | "security";
 type Dict = Record<string, any>;
@@ -10,7 +12,7 @@ type LlmModel = { id: string; ad: string; hazir?: boolean; ready?: boolean; mtp_
 function object(value: unknown): Dict { return value && typeof value === "object" ? value as Dict : {}; }
 function number(value: unknown, fallback: number): number { const n = Number(value); return Number.isFinite(n) ? n : fallback; }
 
-export function SettingsWorkspace({ api, userName }: Props) {
+export function SettingsWorkspace({ api }: Props) {
   const [tab, setTab] = useState<Tab>("general");
   const [settings, setSettings] = useState<Dict>({});
   const [defaults, setDefaults] = useState<Dict>({});
@@ -60,11 +62,16 @@ export function SettingsWorkspace({ api, userName }: Props) {
 
   const save = async (payload: Dict, success: string) => {
     setBusy(true); setError(""); setMessage("");
-    try { const result = await api.post<JsonRecord>("/api/ayarlar", payload); setSettings(object(result.ayarlar)); setMessage(success); }
+    try { const result = await api.post<JsonRecord>("/api/ayarlar", payload); setSettings(object(result.ayarlar)); if (payload.ui) window.dispatchEvent(new CustomEvent("ui-settings-updated", { detail: payload.ui })); setMessage(success); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "Ayarlar kaydedilemedi."); }
     finally { setBusy(false); }
   };
   const update = (key: string, value: unknown) => setSettings((current) => ({ ...current, [key]: value }));
+  const uiSettings = object(settings.ui);
+  const updateUi = (key: string, value: unknown) => setSettings((current) => ({
+    ...current,
+    ui: { ...object(current.ui), [key]: value },
+  }));
   const selectedModel = String(settings.llm_model || models.find((model) => model.ready)?.id || "");
   const tuning = object(settings.llm_model_tuning);
   const selectedTuning = object(tuning[selectedModel]);
@@ -83,6 +90,11 @@ export function SettingsWorkspace({ api, userName }: Props) {
     uretim_varsayilan_seed: number(settings.uretim_varsayilan_seed, -1),
     uretim_varsayilan_max_side: number(settings.uretim_varsayilan_max_side, 1536),
   }, "Genel ve üretim varsayılanları kaydedildi.");
+  const saveUi = () => save({ ui: {
+    history_albums: uiSettings.history_albums === true,
+    auto_open_result: uiSettings.auto_open_result !== false,
+    cinematic_mode: ["off", "soft", "vivid"].includes(String(uiSettings.cinematic_mode)) ? uiSettings.cinematic_mode : "off",
+  } }, "Görünüm ve üretim tercihleri kaydedildi.");
   const saveLlm = () => save({ llm_model: selectedModel, llm_ctx: number(settings.llm_ctx, 8192), llm_model_tuning: { ...tuning, [selectedModel]: selectedTuning } }, "LLM ayarları kaydedildi.");
   const promptOverride = (value: unknown, fallback: unknown) => {
     const text = String(value ?? "").trim();
@@ -90,7 +102,6 @@ export function SettingsWorkspace({ api, userName }: Props) {
   };
   const savePrompts = () => save({
     llm_prompt_destek_yaraticilik: number(settings.llm_prompt_destek_yaraticilik, 0.7),
-    llm_prompt_destek_uzunluk: settings.llm_prompt_destek_uzunluk || "orta",
     uretim_prompt_destek: settings.uretim_prompt_destek === true,
     uretim_prompt_ceviri: settings.uretim_prompt_ceviri === true,
     uretim_prompt_duzenle: settings.uretim_prompt_duzenle === true,
@@ -130,9 +141,8 @@ export function SettingsWorkspace({ api, userName }: Props) {
 
   const tabs: Array<[Tab, string, typeof SlidersHorizontal]> = [["general", "Genel", SlidersHorizontal], ["llm", "LLM", LoaderCircle], ["prompts", "Promptlar", Check], ["security", "Güvenlik", Shield]];
   if (loading) return <section className="feature-page"><div className="feature-state"><LoaderCircle className="spin"/> Ayarlar yükleniyor…</div></section>;
-  return <section className="feature-page settings-workspace" aria-labelledby="settings-title">
-    <header className="feature-heading"><div><p className="eyebrow">KİŞİSEL TERCİHLER</p><h1 id="settings-title">Ayarlar</h1><p>{userName} · Ayarlar bu kullanıcının şifreli kasasında saklanır.</p></div><button className="button" type="button" onClick={() => void load()}><RefreshCw size={15}/> Yenile</button></header>
-    <nav className="settings-tabs" aria-label="Ayar kategorileri">{tabs.map(([id, label, Icon]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => { setTab(id); setMessage(""); setError(""); }}><Icon size={16}/>{label}</button>)}</nav>
+  return <section className="feature-page settings-workspace" aria-label="Ayarlar">
+    <WorkspaceHeader section="settings"><h1 className="workspace-header-label">Ayarlar</h1><nav className="workspace-header-tabs" aria-label="Ayar kategorileri">{tabs.map(([id, label]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => { setTab(id); setMessage(""); setError(""); }}>{label}</button>)}</nav><button type="button" onClick={() => void load()} aria-label="Ayarları yenile" title="Yenile"><RefreshCw size={15}/></button></WorkspaceHeader>
     {error && <div className="feature-alert" role="alert">{error}</div>}{message && <p className="settings-notice" role="status">{message}</p>}
     {tab === "general" && <div className="settings-grid">
       <section className="feature-panel"><div className="feature-panel__heading"><div><p className="eyebrow">KAYITLAR</p><h2>Geçmiş ve varsayılan üretim</h2></div></div>
@@ -141,6 +151,14 @@ export function SettingsWorkspace({ api, userName }: Props) {
         <button className="button button--primary" onClick={() => void saveGeneral()} disabled={busy}><Save size={15}/> Kaydet</button>
       </section>
       <section className="feature-panel"><div className="feature-panel__heading"><div><p className="eyebrow">KASA OTURUMU</p><h2>Otomatik kilit</h2></div></div><p className="muted">Kasa parolası sorulmadan açık kalacağı süre.</p><div className="settings-inline"><input type="number" min={1} max={1440} value={vaultMinutes} onChange={(e) => setVaultMinutes(Number(e.target.value))}/><span>dakika</span><button className="button" onClick={() => void saveTimeout()} disabled={busy}>Süreyi kaydet</button></div></section>
+      <section className="feature-panel"><div className="feature-panel__heading"><div><p className="eyebrow">ARAYÜZ VE ÜRETİM</p><h2>Kişisel görünüm tercihleri</h2></div></div>
+        <div className="settings-checks settings-checks--stack">
+          <label><input type="checkbox" checked={uiSettings.history_albums === true} onChange={(e) => updateUi("history_albums", e.target.checked)}/> Üretim geçmişini albümle <small>Aynı istekten çıkan görselleri tek albümde grupla.</small></label>
+          <label><input type="checkbox" checked={uiSettings.auto_open_result !== false} onChange={(e) => updateUi("auto_open_result", e.target.checked)}/> Üretim bitince sonucu otomatik aç</label>
+        </div>
+        <label className="settings-field">Fotoğraflardaki renk görünümü<select value={String(uiSettings.cinematic_mode || "off")} onChange={(e) => updateUi("cinematic_mode", e.target.value)}><option value="off">Kapalı</option><option value="soft">Yumuşak film</option><option value="vivid">Canlı film</option></select></label>
+        <button className="button button--primary" onClick={() => void saveUi()} disabled={busy}><Save size={15}/> Görünüm tercihlerini kaydet</button>
+      </section>
     </div>}
     {tab === "llm" && <div className="settings-grid settings-grid--wide">
       <section className="feature-panel"><div className="feature-panel__heading"><div><p className="eyebrow">MODEL ÇALIŞMA AYARLARI</p><h2>LLM modeli ve performans</h2></div></div>
@@ -172,7 +190,7 @@ export function SettingsWorkspace({ api, userName }: Props) {
     {tab === "prompts" && <div className="settings-grid settings-grid--wide">
       <section className="feature-panel"><div className="feature-panel__heading"><div><p className="eyebrow">PROMPT DESTEĞİ</p><h2>Üretim ve sohbet tercihleri</h2></div></div>
         <div className="settings-checks settings-checks--stack"><label><input type="checkbox" checked={settings.uretim_prompt_destek === true} onChange={(e) => update("uretim_prompt_destek", e.target.checked)}/> Üretimden önce Prompt Stüdyosu ile iyileştir</label><label><input type="checkbox" checked={settings.uretim_prompt_duzenle === true} onChange={(e) => update("uretim_prompt_duzenle", e.target.checked)}/> Prompt Stüdyosu mevcut promptu düzenlesin</label><label><input type="checkbox" checked={settings.uretim_prompt_ceviri === true} onChange={(e) => update("uretim_prompt_ceviri", e.target.checked)}/> Türkçe promptu görsel üretimi için İngilizceye çevir</label><label><input type="checkbox" checked={settings.llm_streaming !== false} onChange={(e) => update("llm_streaming", e.target.checked)}/> LLM canlı yanıt aktarımı</label><label><input type="checkbox" checked={settings.llm_low_bandwidth === true} onChange={(e) => update("llm_low_bandwidth", e.target.checked)}/> Düşük bant genişliği modu</label></div>
-        <div className="settings-fields-three"><label className="settings-field">Prompt yaratıcılığı<input type="number" min={0.2} max={1.2} step={0.1} value={number(settings.llm_prompt_destek_yaraticilik, 0.7)} onChange={(e) => update("llm_prompt_destek_yaraticilik", Number(e.target.value))}/></label><label className="settings-field">Yanıt uzunluğu<select value={String(settings.llm_prompt_destek_uzunluk || "orta")} onChange={(e) => update("llm_prompt_destek_uzunluk", e.target.value)}><option value="kisa">Kısa</option><option value="orta">Orta</option><option value="uzun">Uzun</option></select></label></div>
+        <label className="settings-field">Prompt yaratıcılığı<input type="number" min={0.2} max={1.2} step={0.1} value={number(settings.llm_prompt_destek_yaraticilik, 0.7)} onChange={(e) => update("llm_prompt_destek_yaraticilik", Number(e.target.value))}/><small>Prompt uzunluğu, seçili sistem yönergesine göre belirlenir.</small></label>
         <div className="settings-fields-two"><div className="settings-prompt-override"><label className="settings-field">Prompt üretim sistem promptu<textarea rows={7} value={String(settings.llm_sistem || defaults.sistem || "")} onChange={(e) => update("llm_sistem", e.target.value)}/></label><button type="button" className="settings-reset" onClick={() => update("llm_sistem", "")}>Varsayılanı kullan</button></div><div className="settings-prompt-override"><label className="settings-field">Sohbet sistem promptu<textarea rows={7} value={String(settings.llm_sohbet_sistem || defaults.sohbet || "")} onChange={(e) => update("llm_sohbet_sistem", e.target.value)}/></label><button type="button" className="settings-reset" onClick={() => update("llm_sohbet_sistem", "")}>Varsayılanı kullan</button></div></div>
         <details className="settings-details"><summary>Mod bazlı talimatlar</summary><div className="settings-fields-two">{([ ["fikir","Fikir"], ["gorsel","Görsel"], ["birlestir","Birleştirme"], ["ceviri","Çeviri"], ["sohbet","Sohbet"] ] as Array<[string,string]>).map(([key,label]) => <div className="settings-prompt-override" key={key}><label className="settings-field">{label}<textarea rows={4} value={String(object(settings.llm_mod)[key] || object(defaults.mod)[key] || "")} onChange={(e) => update("llm_mod", { ...object(settings.llm_mod), [key]: e.target.value })}/></label><button type="button" className="settings-reset" onClick={() => update("llm_mod", { ...object(settings.llm_mod), [key]: "" })}>Varsayılanı kullan</button></div>)}</div></details>
         <button type="button" className="settings-reset" onClick={resetPromptOverrides}>Tüm sistem promptlarını varsayılanlara döndür</button>
@@ -180,8 +198,8 @@ export function SettingsWorkspace({ api, userName }: Props) {
       </section>
     </div>}
     {tab === "security" && <div className="settings-grid">
-      <section className="feature-panel"><div className="feature-panel__heading"><div><p className="eyebrow">HESAP</p><h2>Hesap parolası</h2></div></div><p className="muted">Giriş parolası kasa parolasından ayrıdır.</p><label className="settings-field">Mevcut hesap parolası<input type="password" autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)}/></label><label className="settings-field">Yeni hesap parolası<input type="password" autoComplete="new-password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)}/></label><button className="button" onClick={() => void changeAccountPassword()} disabled={busy || !currentPassword || !newPassword}>Hesap parolasını değiştir</button></section>
-      <section className="feature-panel"><div className="feature-panel__heading"><div><p className="eyebrow">ŞİFRELİ KASA</p><h2>Kasa parolası</h2></div></div><p className="muted">Değişiklik sırasında kasa verileri yeni parolayla yeniden şifrelenir.</p><label className="settings-field">Mevcut kasa parolası<input type="password" autoComplete="current-password" value={vaultCurrent} onChange={(e) => setVaultCurrent(e.target.value)}/></label><label className="settings-field">Yeni kasa parolası<input type="password" autoComplete="new-password" value={vaultNext} onChange={(e) => setVaultNext(e.target.value)}/></label><label className="settings-field">Yeni parolayı doğrula<input type="password" autoComplete="new-password" value={vaultRepeat} onChange={(e) => setVaultRepeat(e.target.value)}/></label><button className="button" onClick={() => void changeVaultPassword()} disabled={busy || !vaultCurrent || !vaultNext || !vaultRepeat}>Kasa parolasını değiştir</button></section>
+      <section className="feature-panel"><div className="feature-panel__heading"><div><p className="eyebrow">HESAP</p><h2>Hesap parolası</h2></div></div><p className="muted">Giriş parolası kasa parolasından ayrıdır.</p><label className="settings-field">Mevcut hesap parolası<PasswordInput autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)}/></label><label className="settings-field">Yeni hesap parolası<PasswordInput autoComplete="new-password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)}/></label><button className="button" onClick={() => void changeAccountPassword()} disabled={busy || !currentPassword || !newPassword}>Hesap parolasını değiştir</button></section>
+      <section className="feature-panel"><div className="feature-panel__heading"><div><p className="eyebrow">ŞİFRELİ KASA</p><h2>Kasa parolası</h2></div></div><p className="muted">Değişiklik sırasında kasa verileri yeni parolayla yeniden şifrelenir.</p><label className="settings-field">Mevcut kasa parolası<PasswordInput autoComplete="current-password" value={vaultCurrent} onChange={(e) => setVaultCurrent(e.target.value)}/></label><label className="settings-field">Yeni kasa parolası<PasswordInput autoComplete="new-password" value={vaultNext} onChange={(e) => setVaultNext(e.target.value)}/></label><label className="settings-field">Yeni parolayı doğrula<PasswordInput autoComplete="new-password" value={vaultRepeat} onChange={(e) => setVaultRepeat(e.target.value)}/></label><button className="button" onClick={() => void changeVaultPassword()} disabled={busy || !vaultCurrent || !vaultNext || !vaultRepeat}>Kasa parolasını değiştir</button></section>
     </div>}
     {message && <p className="settings-notice settings-notice--bottom" role="status"><Check size={15}/>{message}</p>}
   </section>;
@@ -195,12 +213,12 @@ export function AdminWorkspace({ api }: { api: ProductionApi }) {
   useEffect(() => { void load(); }, [load]);
   const run = async (action: () => Promise<unknown>, ok: string) => { setBusy(true); setError(""); setNotice(""); try { await action(); setNotice(ok); await load(); } catch (reason) { setError(reason instanceof Error ? reason.message : "İşlem başarısız."); } finally { setBusy(false); } };
   const create = (event: React.FormEvent) => { event.preventDefault(); void run(() => api.post("/api/kullanici/ekle", { kullanici: name.trim(), sifre: password, rol: role, kota_mb: quotaMb, kota_kayit: quotaCount }), `“${name.trim()}” kullanıcısı eklendi.`).then(() => { setName(""); setPassword(""); }); };
-  return <section className="feature-page" aria-labelledby="admin-title"><header className="feature-heading"><div><p className="eyebrow">YÖNETİM</p><h1 id="admin-title">Kullanıcılar</h1><p>Hesap adları, roller ve kota bilgileri.</p></div><button className="button" onClick={() => void load()}><RefreshCw size={15}/> Yenile</button></header>
+  return <section className="feature-page" aria-label="Kullanıcılar"><WorkspaceHeader section="admin"><h1 className="workspace-header-label">Kullanıcılar</h1><button type="button" onClick={() => void load()} aria-label="Kullanıcıları yenile" title="Yenile"><RefreshCw size={15}/></button></WorkspaceHeader>
     {error && <div className="feature-alert" role="alert">{error}</div>}{notice && <p className="settings-notice" role="status">{notice}</p>}
     <section className="feature-panel"><div className="feature-panel__heading"><div><p className="eyebrow">HESAPLAR</p><h2>{users.length} kullanıcı</h2></div></div>
       {loading ? <p className="muted" role="status">Kullanıcılar yükleniyor…</p> : error ? <p className="muted">Liste alınamadı. Yeniden deneyebilirsin.</p> : !users.length ? <p className="muted">Kullanıcı kaydı bulunamadı.</p> : <div className="admin-user-list">{users.map((user) => <AdminUser key={user.kullanici} user={user} busy={busy} onSave={(mb, count) => void run(() => api.post("/api/kullanici/kota", { kullanici: user.kullanici, kota_mb: mb, kota_kayit: count }), `“${user.kullanici}” kotası güncellendi.`)} onDelete={() => { if (window.confirm(`${user.kullanici} hesabı ve bu hesaba ait veriler silinsin mi?`)) void run(() => api.post("/api/kullanici/sil", { kullanici: user.kullanici }), `“${user.kullanici}” hesabı silindi.`); }}/>)}</div>}
     </section>
-    <form className="feature-panel admin-create" onSubmit={create}><div className="feature-panel__heading"><div><p className="eyebrow">YENİ HESAP</p><h2>Kullanıcı ekle</h2></div></div><div className="settings-fields-three"><label className="settings-field">Kullanıcı adı<input value={name} onChange={(e) => setName(e.target.value)} required autoComplete="off"/></label><label className="settings-field">İlk parola<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="new-password"/></label><label className="settings-field">Rol<select value={role} onChange={(e) => setRole(e.target.value)}><option value="uye">Üye</option><option value="admin">Admin</option></select></label><label className="settings-field">Kota · MB<input type="number" min={0} value={quotaMb} onChange={(e) => setQuotaMb(Number(e.target.value))}/></label><label className="settings-field">Kota · kayıt<input type="number" min={0} value={quotaCount} onChange={(e) => setQuotaCount(Number(e.target.value))}/></label></div><p className="muted">0 kota değeri sınırsız alan veya kayıt anlamına gelir.</p><button className="button button--primary" disabled={busy}>Hesap oluştur</button></form>
+    <form className="feature-panel admin-create" onSubmit={create}><div className="feature-panel__heading"><div><p className="eyebrow">YENİ HESAP</p><h2>Kullanıcı ekle</h2></div></div><div className="settings-fields-three"><label className="settings-field">Kullanıcı adı<input value={name} onChange={(e) => setName(e.target.value)} required autoComplete="off"/></label><label className="settings-field">İlk parola<PasswordInput value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="new-password"/></label><label className="settings-field">Rol<select value={role} onChange={(e) => setRole(e.target.value)}><option value="uye">Üye</option><option value="admin">Admin</option></select></label><label className="settings-field">Kota · MB<input type="number" min={0} value={quotaMb} onChange={(e) => setQuotaMb(Number(e.target.value))}/></label><label className="settings-field">Kota · kayıt<input type="number" min={0} value={quotaCount} onChange={(e) => setQuotaCount(Number(e.target.value))}/></label></div><p className="muted">0 kota değeri sınırsız alan veya kayıt anlamına gelir.</p><button className="button button--primary" disabled={busy}>Hesap oluştur</button></form>
   </section>;
 }
 

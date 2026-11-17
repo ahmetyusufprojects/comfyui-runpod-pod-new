@@ -1,7 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUp, Image, LoaderCircle, SlidersHorizontal, Square, Video, X } from "lucide-react";
+import { imageClickZone } from "../../ui/imageNavigation";
+import { useOverlayScrollLock } from "../../ui/overlay";
+import { useWorkspaceActive } from "../../ui/WorkspaceShell";
+import { ImageFullscreen } from "../../ui/ImageFullscreen";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { WorkspaceHeaderTarget } from "../../ui/WorkspaceShell";
+import { ArrowUp, Clock3, Image, SlidersHorizontal, Square, Video, X } from "lucide-react";
 import type { JsonRecord, ModelInstance, ProductionApi } from "../../lib/api/client";
 import { GenerationOptions, type GenerationLoraOption, type GenerationModelOption, type GenerationOptionsValue } from "./GenerationOptions";
+import { ProductionHistory, type ProductionHistoryItem } from "./ProductionHistory";
+import { PasswordInput } from "../../ui/PasswordInput";
 
 type Phase = "loading" | "setup" | "login" | "vault" | "ready" | "error";
 type Mode = "image" | "video";
@@ -15,6 +23,7 @@ interface Props {
   initialNegative?: string;
   referenceFile?: File | null;
   onOpenPromptStudio?: (prompt: string, editMode: boolean, negative: string, presetDefaults?: JsonRecord) => void;
+  onOpenLibrary?: () => void;
   registerQuickGenerate?: (handler: ((prompt: string, negative: string, files: File[]) => void) | null) => void;
   initialPreset?: JsonRecord;
 }
@@ -69,52 +78,87 @@ function AuthGate({ phase, refresh, api, vaultMissing, vaultRecover }: { phase: 
     <span className="auth-mark">M</span><p className="eyebrow">MOODY STUDIO</p><h1>{title}</h1>
     <p className="auth-copy">{phase === "setup" ? "Hesabın ve kasa parolan bu cihazda saklanır." : phase === "login" ? "Devam etmek için hesabına giriş yap." : phase === "vault" ? vaultRecover ? "Tamamlanmamış kasa kurtarma işlemini sürdür." : vaultMissing ? "Yeni şifreli çalışma alanının parolasını belirle." : "Şifreli çalışma alanına erişmek için kasa parolanı gir." : "Sunucuya ulaşılamıyor."}</p>
     {(phase === "setup" || phase === "login") && <label>Kullanıcı adı<input autoComplete="username" value={user} onChange={event => setUser(event.target.value)} required/></label>}
-    {phase !== "error" && phase !== "loading" && <label>{phase === "vault" ? vaultMissing ? "Yeni kasa parolası" : "Kasa parolası" : "Parola"}<input type="password" autoComplete={phase === "login" || (phase === "vault" && !vaultMissing) ? "current-password" : "new-password"} value={password} onChange={event => setPassword(event.target.value)} required/></label>}
-    {phase === "vault" && vaultMissing && <><label>Yeni kasa parolasını doğrula<input type="password" autoComplete="new-password" value={password2} onChange={event => setPassword2(event.target.value)} required/></label><label className="ack-risk"><input type="checkbox" checked={ackRisk} onChange={event => setAckRisk(event.target.checked)}/> Parola gücü uyarısını anladım.</label></>}
+    {phase !== "error" && phase !== "loading" && <label>{phase === "vault" ? vaultMissing ? "Yeni kasa parolası" : "Kasa parolası" : "Parola"}<PasswordInput autoComplete={phase === "login" || (phase === "vault" && !vaultMissing) ? "current-password" : "new-password"} value={password} onChange={event => setPassword(event.target.value)} required/></label>}
+    {phase === "vault" && vaultMissing && <><label>Yeni kasa parolasını doğrula<PasswordInput autoComplete="new-password" value={password2} onChange={event => setPassword2(event.target.value)} required/></label><label className="ack-risk"><input type="checkbox" checked={ackRisk} onChange={event => setAckRisk(event.target.checked)}/> Parola gücü uyarısını anladım.</label></>}
     {error && <p className="form-error" role="alert">{error}</p>}
     {phase === "error" ? <button type="button" className="primary-button" onClick={refresh}>Yeniden dene</button> : <button className="primary-button" disabled={busy}>{busy ? "Kontrol ediliyor…" : "Devam et"}</button>}
   </form></main>;
 }
 
-function MediaCanvas({ mode, job }: { mode: Mode; job: Job | null }) {
+function MediaCanvas({ mode, job, onOpenFullscreen, onStep }: { mode: Mode; job: Job | null; onOpenFullscreen: () => void; onStep: (direction: -1 | 1) => void }) {
   const media = (job?.result ?? {}) as JsonRecord;
   const firstImage = Array.isArray(media.gorseller) ? media.gorseller[0] : undefined;
   const src = (media.video_url ?? firstImage ?? media.url ?? media.src ?? media.image_url) as string | undefined;
   const poster = (media.video_poster_url ?? media.poster_url ?? media.poster) as string | undefined;
   const video = mode === "video" || Boolean(media.video_url);
   return <section className="media-stage" aria-label="Üretim sonucu">
-    {src ? video ? <video className="media-stage__media" src={src} poster={poster} controls playsInline/> : <img className="media-stage__media" src={src} alt="Üretilen sonuç"/> :
-      <div className="media-empty"><span className="media-empty__icon">{mode === "video" ? <Video/> : <Image/>}</span><p className="eyebrow">YARATIM ALANI</p><h1>{job?.status === "running" ? "Sonucun hazırlanıyor" : "Aklındakini hayata geçir"}</h1><p>{job?.message || "Bir açıklama yaz, modelini seç ve üretime başla."}</p><div className="canvas-hint"><span/> Sonuçların burada görünecek</div></div>}
-    {job?.status === "error" && job.message && <p className="workspace-error" role="alert">{job.message}</p>}
-    {job && ["running", "queued", "stopping"].includes(job.status) && <div className="job-progress" role="status"><div><LoaderCircle className="spin" size={16}/><span>{job.message || (job.status === "queued" ? "Sırada bekliyor" : "Üretiliyor")}</span><b>{Math.round((job.progress ?? 0) * 100)}%</b></div><div className="job-progress__track"><span style={{ width: `${Math.max(0, Math.min(100, (job.progress ?? 0.04) * 100))}%` }}/></div></div>}
+    {src ? video ? <video className="media-stage__media" src={src} poster={poster} controls playsInline/> : <button type="button" className="media-stage__fullscreen" onClick={event => { const zone = imageClickZone(event); if (zone === 0) onOpenFullscreen(); else onStep(zone); }} aria-label="Görseli tam ekranda aç"><img className="media-stage__media" src={src} alt="Üretilen sonuç"/></button> :
+      <div className="media-empty" aria-label={mode === "video" ? "Video sonucu burada gösterilecek" : "Görsel sonucu burada gösterilecek"}><span className="media-empty__icon">{mode === "video" ? <Video/> : <Image/>}</span></div>}
   </section>;
 }
 
-function Composer({ mode, setMode, prompt, setPrompt, busy, onSubmit, onCancel, files, setFiles, onControls, onOpenPromptStudio }: {
-  mode: Mode; setMode: (mode: Mode) => void; prompt: string; setPrompt: (prompt: string) => void;
-  busy: boolean; onSubmit: () => void; onCancel: () => void; files: File[]; setFiles: (files: File[]) => void;
-  onControls: () => void; onOpenPromptStudio: () => void;
+function Composer({ mode, prompt, setPrompt, busy, onSubmit, onCancel, files, setFiles, onOpenLibrary, onOpenSettings, allowReferences, status, progress, notice, error }: {
+  mode: Mode; prompt: string; setPrompt: (prompt: string) => void;
+  busy: boolean; onSubmit: () => void; onCancel: () => void; files: File[]; setFiles: React.Dispatch<React.SetStateAction<File[]>>;
+  onOpenLibrary?: () => void; onOpenSettings: () => void; allowReferences: boolean;
+  status: string; progress: number | null; notice: string; error: string;
 }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const setAt = (index: number, file: File | null) => setFiles(index === 0 ? [file, files[1]].filter((item): item is File => Boolean(item)) : [files[0], file].filter((item): item is File => Boolean(item)));
-  return <section className="composer" aria-label="Üretim isteği"><div className="composer__modes" role="tablist" aria-label="Üretim türü">
-    <button type="button" role="tab" aria-selected={mode === "image"} className={mode === "image" ? "selected" : ""} onClick={() => setMode("image")}><Image size={15}/> Görsel</button>
-    <button type="button" role="tab" aria-selected={mode === "video"} className={mode === "video" ? "selected" : ""} onClick={() => setMode("video")}><Video size={15}/> Video</button>
-  </div><div className="composer__entry">
-    <label className="composer__prompt-label" htmlFor="production-prompt">İsteğini yaz</label>
-    <textarea id="production-prompt" value={prompt} onChange={event => setPrompt(event.target.value)} rows={3} placeholder={mode === "image" ? "Görselini tarif et…" : "Videoda neler olsun?"} disabled={busy}/>
-    <div className="production-references">
-      {[0, 1].map(index => <div className="production-reference" key={index}><input ref={index === 0 ? fileInputRef : undefined} type="file" accept="image/*" aria-label={index === 0 ? "Birinci referans fotoğrafı" : "İkinci referans fotoğrafı"} onChange={event => setAt(index, event.target.files?.[0] ?? null)}/>{files[index] && <span>{files[index].name}<button type="button" aria-label={`${index + 1}. referansı kaldır`} onClick={() => setAt(index, null)}><X size={13}/></button></span>}</div>)}
+  const promptInputRef = useRef<HTMLTextAreaElement>(null);
+  const [promptEditing, setPromptEditing] = useState(false);
+  const active = useWorkspaceActive("production");
+  useOverlayScrollLock(promptEditing && active);
+  const [addOpen, setAddOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const previewUrls = useMemo(() => files.map(file => URL.createObjectURL(file)), [files]);
+  useEffect(() => () => previewUrls.forEach(url => URL.revokeObjectURL(url)), [previewUrls]);
+  const removeAt = (index: number) => setFiles(current => current.filter((_, itemIndex) => itemIndex !== index));
+  const chooseFile = (file?: File) => { if (file) setFiles(current => current.length < 2 ? [...current, file] : [current[0], file]); setAddOpen(false); };
+  const statusText = error || (busy && progress !== null ? `${status} · ${progress}%` : busy ? status : notice || status);
+  useEffect(() => {
+    if (!promptEditing) return;
+    const input = promptInputRef.current;
+    if (!input) return;
+    const viewport = window.visualViewport;
+    const scrollPromptIntoView = () => {
+      const visibleHeight = viewport?.height ?? window.innerHeight;
+      input.style.setProperty("--keyboard-visible-height", `${visibleHeight}px`);
+      input.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    };
+    const blurOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        input.blur();
+        setPromptEditing(false);
+      }
+    };
+    scrollPromptIntoView();
+    viewport?.addEventListener("resize", scrollPromptIntoView);
+    window.addEventListener("resize", scrollPromptIntoView);
+    window.addEventListener("keydown", blurOnEscape);
+    return () => {
+      viewport?.removeEventListener("resize", scrollPromptIntoView);
+      window.removeEventListener("resize", scrollPromptIntoView);
+      window.removeEventListener("keydown", blurOnEscape);
+      input.style.removeProperty("--keyboard-visible-height");
+    };
+  }, [promptEditing]);
+  return <section className={`composer${promptEditing ? " composer--prompt-editing" : ""}`} aria-label="Üretim isteği">
+    {files.length > 0 && <div className={`production-references${promptEditing ? " is-hidden" : ""}`} aria-label="Referans görselleri">{files.map((file, index) => <div className="production-reference has-file" key={`${file.name}-${index}`}><img src={previewUrls[index]} alt={`${index + 1}. referans önizlemesi`}/><span>{index + 1}<button type="button" aria-label={`${index + 1}. referansı kaldır`} disabled={busy} onClick={() => removeAt(index)}><X size={13}/></button></span></div>)}</div>}
+    <div className="composer__bar">
+      <button type="button" className={`icon-button composer-tools-toggle${promptEditing ? " is-hidden" : ""}`} aria-label="Ek seçenekler" aria-expanded={toolsOpen} onClick={() => { setToolsOpen(value => !value); setAddOpen(false); }}>⋯</button>
+      {toolsOpen && <><div className={`composer-menu-wrap composer-plus-wrap${promptEditing ? " is-hidden" : ""}`}><button type="button" className="icon-button composer-plus" aria-label="Referans ekle" aria-expanded={addOpen} onClick={() => setAddOpen(value => !value)} disabled={busy || (mode === "video" && !allowReferences)}>+</button>{addOpen && <div className="composer-popover"><button type="button" onClick={() => fileInputRef.current?.click()}><Image size={15}/> Fotoğraf seç</button>{onOpenLibrary && <button type="button" onClick={() => { setAddOpen(false); onOpenLibrary(); }}><Image size={15}/> Kütüphaneden seç</button>}</div>}</div><button type="button" className={`icon-button composer-more${promptEditing ? " is-hidden" : ""}`} aria-label="Üretim ayarları" onClick={onOpenSettings}><SlidersHorizontal size={16}/></button></>}
+      <label className="composer__prompt-label sr-only" htmlFor="production-prompt">İsteğini yaz</label><textarea ref={promptInputRef} id="production-prompt" value={prompt} onChange={event => setPrompt(event.target.value)} onFocus={() => setPromptEditing(true)} onBlur={() => setPromptEditing(false)} rows={1} placeholder={mode === "image" ? "Görselini tarif et…" : "Videoda neler olsun?"} disabled={busy}/>
+      <input ref={fileInputRef} className="composer-file-input" type="file" accept="image/jpeg,image/png,image/webp" aria-label="Referans fotoğrafı seç" disabled={busy} onChange={event => { chooseFile(event.target.files?.[0]); event.currentTarget.value = ""; }}/>
+      <button type="button" className="send-button composer-send" onClick={onSubmit} disabled={busy || !prompt.trim()} aria-label="Üret"><ArrowUp size={16}/></button>
+      <button type="button" className={`send-button send-button--stop composer-stop${promptEditing ? " is-hidden" : ""}`} onClick={onCancel} disabled={!busy} aria-label="Durdur"><Square size={13} fill="currentColor"/></button>
     </div>
-    <div className="composer__actions"><button type="button" className="icon-button file-button" title="Referans fotoğrafı ekle" onClick={() => fileInputRef.current?.click()}><Image size={17}/><span>Fotoğraf</span></button>
-      <button type="button" className="icon-button control-trigger" onClick={onOpenPromptStudio}><span>Promptu düzenle</span></button>
-      <button type="button" className="icon-button control-trigger" onClick={onControls}><SlidersHorizontal size={16}/><span>Ayarlar</span></button>
-      {busy ? <button type="button" className="send-button send-button--stop" onClick={onCancel} aria-label="Üretimi durdur"><Square size={15} fill="currentColor"/> Durdur</button> : <button type="button" className="send-button" onClick={onSubmit} disabled={!prompt.trim()}><ArrowUp size={17}/><span>Üret</span></button>}
-    </div>
-  </div></section>;
+    {!promptEditing && <div className={`composer__status${error ? " is-error" : ""}`} role={error ? "alert" : "status"}><span className={busy ? "is-active" : ""}/><span className="composer__status-text">{statusText}</span>{busy && progress !== null && <span className="composer__status-progress" aria-label={`${progress}%`}>{progress}%</span>}</div>}
+  </section>;
 }
 
-export function ProductionWorkspace({ api, embedded = false, initialPrompt = "", initialNegative = "", referenceFile = null, onOpenPromptStudio, registerQuickGenerate, initialPreset }: Props) {
+export function ProductionWorkspace({ api, embedded = false, initialPrompt = "", initialNegative = "", referenceFile = null, onOpenPromptStudio, onOpenLibrary, registerQuickGenerate, initialPreset }: Props) {
+  const headerTarget = useContext(WorkspaceHeaderTarget);
   const [phase, setPhase] = useState<Phase>(embedded ? "ready" : "loading");
   const [instances, setInstances] = useState<ModelInstance[]>([]);
   const [llmModels, setLlmModels] = useState<GenerationModelOption[]>([]);
@@ -125,7 +169,11 @@ export function ProductionWorkspace({ api, embedded = false, initialPrompt = "",
   const [options, setOptions] = useState<GenerationOptionsValue>(DEFAULT_OPTIONS);
   const [job, setJob] = useState<Job | null>(null);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [autoOpenResult, setAutoOpenResult] = useState(true);
   const [controlsOpen, setControlsOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [fullscreenImage, setFullscreenImage] = useState("");
+  const steppingHistory = useRef(false);
   const [loadingError, setLoadingError] = useState("");
   const [notice, setNotice] = useState("");
   const [vaultMissing, setVaultMissing] = useState(false);
@@ -156,6 +204,8 @@ export function ProductionWorkspace({ api, embedded = false, initialPrompt = "",
   const currentFamily = options.mode === "image" ? selectedImage?.family ?? "" : options.videoModelId;
   const referenceCount = options.mode === "video" && options.videoModelId === "wan22" ? 0 : files.length;
   const busy = Boolean(job && ["queued", "running", "stopping"].includes(job.status));
+  const jobStatus = loadingError || (busy ? job?.status === "queued" ? "Sırada bekliyor" : job?.message || "Üretiliyor" : job?.status === "done" ? "Üretim tamamlandı" : job?.status === "error" ? job.message || "Üretim başarısız" : notice || "Hazır");
+  const statusPercent = job?.progress == null ? null : Math.round(job.progress * 100);
 
   const refresh = useCallback(async () => {
     if (!embedded) setPhase("loading");
@@ -173,6 +223,8 @@ export function ProductionWorkspace({ api, embedded = false, initialPrompt = "",
       const modelList = Array.isArray(status.model_instances) ? status.model_instances as ModelInstance[] : [];
       const llms = Array.isArray(status.llm_models) ? status.llm_models as JsonRecord[] : [];
       const settings = (settingsResult.ayarlar ?? settingsResult) as JsonRecord;
+      const uiSettings = settings.ui && typeof settings.ui === "object" ? settings.ui as JsonRecord : {};
+      setAutoOpenResult(uiSettings.auto_open_result !== false);
       const savedForm = (settings.form ?? {}) as JsonRecord;
       setInstances(modelList);
       setLlmModels(llms.map(item => ({ id: String(item.id ?? ""), name: String(item.ad ?? item.label ?? item.id ?? "LLM"), ready: Boolean(item.hazir) })).filter(item => item.id));
@@ -329,6 +381,9 @@ export function ProductionWorkspace({ api, embedded = false, initialPrompt = "",
       const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",", 2)[1] || ""); reader.onerror = reject; reader.readAsDataURL(file);
     });
     try {
+      if (activeFiles.some(file => !/^image\/(jpeg|png|webp)$/i.test(file.type) || file.size > 25 * 1024 * 1024)) {
+        throw new Error("Yalnızca JPEG, PNG veya WebP türünde ve 25 MB'dan küçük referans görselleri ekleyebilirsin.");
+      }
       const [image, image2] = await Promise.all([activeFiles[0] ? toBase64(activeFiles[0]) : "", activeFiles[1] ? toBase64(activeFiles[1]) : ""]);
       const requestedLoras = Object.entries(options.loraWeights).map(([id, weight]) => ({ id, weight }));
       const enhanceEnabled = options.mode === "image" ? options.imageEnhance : options.videoEnhance;
@@ -391,6 +446,10 @@ export function ProductionWorkspace({ api, embedded = false, initialPrompt = "",
         const raw = Number(progress?.oran ?? 0);
         const next: Job = { ...job, status, progress: raw > 1 ? raw / 100 : raw, message: String(data.hata ?? progress?.calisan ?? (state === "kuyrukta" ? "Sırada bekliyor" : "Üretiliyor")), result: data.sonuc as JsonRecord | undefined };
         setJob(next);
+        if (status === "done" && autoOpenResult && next.result && completedJobRef.current !== job.id) {
+          completedJobRef.current = job.id;
+          setJob(next);
+        }
         if (["done", "error", "cancelled"].includes(status) && status !== "done") continuousRef.current = false;
         if (status === "done" && continuousRef.current && completedJobRef.current !== job.id) {
           completedJobRef.current = job.id;
@@ -402,7 +461,7 @@ export function ProductionWorkspace({ api, embedded = false, initialPrompt = "",
     };
     void poll(); const timer = window.setInterval(() => void poll(), 1200);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [api, job?.id, job?.status, options.promptAssist, options.promptRepeat, phase]);
+  }, [api, autoOpenResult, job?.id, job?.status, options.promptAssist, options.promptRepeat, phase]);
 
   const submit = () => {
     if (options.promptEdit && onOpenPromptStudio) { onOpenPromptStudio(prompt, true, negative, promptPresetDefaults()); return; }
@@ -431,6 +490,35 @@ export function ProductionWorkspace({ api, embedded = false, initialPrompt = "",
     catch (reason) { setLoadingError(reason instanceof Error ? reason.message : "İş durdurulamadı."); }
   };
 
+  const openHistoryItem = (item: ProductionHistoryItem) => {
+    const isVideo = item.tur === "video";
+    const videoUrl = isVideo ? item.url : undefined;
+    setOptions(current => ({ ...current, mode: isVideo ? "video" : "image" }));
+    setJob({
+      id: item.kayit || `history-${item.dosya || item.url}`,
+      status: "done",
+      progress: 1,
+      message: "Üretim geçmişinden açıldı.",
+      result: {
+        ...(isVideo ? { video_url: videoUrl } : { gorseller: [item.url] }),
+        video_poster_url: item.video_poster_url,
+        model: item.model,
+        prompt: item.prompt,
+        negative: item.negative,
+        seed: item.seed,
+        steps: item.steps,
+        cfg: item.cfg,
+        sampler: item.sampler,
+        width: item.width,
+        height: item.height,
+        tarih: item.tarih,
+        gecmis: item.kayit,
+        gecmis_dosyalar: item.dosya ? [item.dosya] : [],
+      },
+    });
+    if (fullscreenImage && !isVideo) setFullscreenImage(item.url);
+  };
+
   const changeOptions = (patch: Partial<GenerationOptionsValue>) => {
     setOptions(current => {
       const next = { ...current, ...patch };
@@ -449,13 +537,52 @@ export function ProductionWorkspace({ api, embedded = false, initialPrompt = "",
     });
   };
 
+  const stepHistory = async (direction: -1 | 1) => {
+    if (steppingHistory.current) return;
+    const record = job?.result?.gecmis;
+    const file = Array.isArray(job?.result?.gecmis_dosyalar) ? job.result.gecmis_dosyalar[0] : undefined;
+    if (!record) return;
+    steppingHistory.current = true;
+    try {
+      let page = 1;
+      let previous: ProductionHistoryItem | undefined;
+      let found = false;
+      while (true) {
+        const data = await api.get<{ kayitlar?: ProductionHistoryItem[]; toplam?: number }>(`/api/gecmis?sayfa=${page}&adet=100`);
+        const items = data.kayitlar ?? [];
+        for (const item of items) {
+          if (item.tur === "video") continue;
+          if (found && direction === 1) { openHistoryItem(item); return; }
+          if (item.kayit === record && (!file || item.dosya === file)) {
+            if (direction === -1) { if (previous) openHistoryItem(previous); return; }
+            found = true;
+          }
+          previous = item;
+        }
+        if (!items.length || page * 100 >= Number(data.toplam ?? items.length)) break;
+        page += 1;
+      }
+    } catch { setLoadingError("Geçmişteki diğer görseller alınamadı."); }
+    finally { steppingHistory.current = false; }
+  };
   if (phase !== "ready") return <AuthGate phase={phase} refresh={() => void refresh()} api={api} vaultMissing={vaultMissing} vaultRecover={vaultRecover}/>;
-  return <main id="production" className="production-main production-main--workspace">
-    <div className="workspace-heading"><div><p className="eyebrow">YENİ ÇALIŞMA</p><h1>Üretim alanı</h1></div><span className="connection-state"><i/> Bağlı</span></div>
-    <div className="workspace-grid workspace-grid--integrated"><div className="workspace-center"><MediaCanvas mode={options.mode} job={job}/>{loadingError && <p className="workspace-error" role="alert">{loadingError}</p>}{notice && <p className="production-settings-saved" role="status">{notice}</p>}
-      <Composer mode={options.mode} setMode={mode => changeOptions({ mode })} prompt={prompt} setPrompt={setPrompt} busy={busy} onSubmit={submit} onCancel={() => void cancel()} files={files} setFiles={setFiles} onControls={() => setControlsOpen(true)} onOpenPromptStudio={() => onOpenPromptStudio?.(prompt, options.promptEdit, negative, promptPresetDefaults())}/>
-    </div></div>
-    <GenerationOptions value={options} onChange={changeOptions} imageModels={imageModels} videoModels={videoModels} llmModels={llmModels} loras={loras} referenceCount={referenceCount} open={controlsOpen} onClose={() => setControlsOpen(false)}/>
+  const canOpenHistoryItem = Boolean(job && job.status === "done" && (job.result?.gecmis || job.result?.gecmis_dosyalar));
+  const currentMedia = (job?.result ?? {}) as JsonRecord;
+  const currentImage = currentMedia.video_url ?? (Array.isArray(currentMedia.gorseller) ? currentMedia.gorseller[0] : undefined) ?? currentMedia.url ?? currentMedia.src ?? currentMedia.image_url;
+  const heading = <div className="workspace-heading production-top-heading"><button type="button" className="production-history-toggle" aria-expanded={historyOpen} aria-controls="production-history-panel" onClick={() => setHistoryOpen(true)}><Clock3 size={14}/><span>Geçmiş</span></button><div className="production-top-modes" role="group" aria-label="Üretim türü"><button type="button" aria-label="Görsel" title="Görsel" aria-pressed={options.mode === "image"} onClick={() => changeOptions({ mode: "image" })}><Image size={16}/></button><button type="button" aria-label="Video" title="Video" aria-pressed={options.mode === "video"} onClick={() => changeOptions({ mode: "video" })}><Video size={16}/></button></div><span className="production-heading-model" title={options.mode === "image" ? selectedImage?.name : videoModels.find(model => model.id === options.videoModelId)?.name}>{options.mode === "image" ? selectedImage?.name ?? "Model seçilmedi" : videoModels.find(model => model.id === options.videoModelId)?.name ?? "Video modeli seçilmedi"}{(options.mode === "image" ? selectedImage?.ready : videoModels.find(model => model.id === options.videoModelId)?.ready) === false && <small> · hazır değil</small>}</span></div>;
+  return <main id="production" className={`production-main production-main--workspace${historyOpen ? " has-open-history" : ""}`}>
+    {headerTarget ? createPortal(heading, headerTarget) : heading}
+    <div className={`workspace-grid workspace-grid--integrated${historyOpen ? " has-history" : ""}`}>
+      <ProductionHistory api={api} open={historyOpen} onClose={() => setHistoryOpen(false)} onSelect={openHistoryItem}/>
+      <div className="workspace-center">
+        <MediaCanvas mode={options.mode} job={job} onStep={direction => void stepHistory(direction)} onOpenFullscreen={() => setFullscreenImage(String(currentImage ?? ""))}/>
+        {canOpenHistoryItem && <section className="production-details" aria-label="Görsel ve üretim bilgileri"><h2>Görsel bilgisi</h2><dl>{([["Prompt", job?.result?.prompt], ["Negatif prompt", job?.result?.negative], ["Model", job?.result?.model], ["Tarih", job?.result?.tarih], ["Genişlik", job?.result?.width], ["Yükseklik", job?.result?.height], ["Seed", job?.result?.seed], ["Adımlar", job?.result?.steps], ["CFG", job?.result?.cfg], ["Örnekleyici", job?.result?.sampler]] as Array<[string, unknown]>).filter(([, value]) => value !== undefined && value !== null && value !== "").map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{String(value)}</dd></div>)}</dl></section>}
+        {loadingError && busy && <p className="workspace-error" role="alert">{loadingError}</p>}
+      </div>
+    </div>
+    <Composer mode={options.mode} prompt={prompt} setPrompt={setPrompt} busy={busy} onSubmit={submit} onCancel={() => void cancel()} files={files} setFiles={setFiles} allowReferences={options.mode === "image" || options.videoModelId !== "wan22"} onOpenLibrary={onOpenLibrary} onOpenSettings={() => setControlsOpen(true)} status={jobStatus} progress={statusPercent} notice={notice} error={loadingError}/>
+    <GenerationOptions value={options} onChange={changeOptions} imageModels={imageModels} videoModels={videoModels} llmModels={llmModels} loras={loras} referenceCount={referenceCount} negativePrompt={negative} onNegativePromptChange={setNegative} open={controlsOpen} onClose={() => setControlsOpen(false)}/>
+    {fullscreenImage && <ImageFullscreen src={fullscreenImage} onClose={() => setFullscreenImage("")} onStep={direction => void stepHistory(direction)}/>}
     {!embedded && <footer className="workspace-footer"><span>Çalışma alanı</span><a href={legacy}>Önceki arayüz ↗</a></footer>}
   </main>;
 }

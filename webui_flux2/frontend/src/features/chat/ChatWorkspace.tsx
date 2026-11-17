@@ -1,5 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
-import { LoaderCircle, Square, X } from "lucide-react";
+import { imageClickZone } from "../../ui/imageNavigation";
+import { useOverlayScrollLock, useSwipeToClose } from "../../ui/overlay";
+import { useWorkspaceActive } from "../../ui/WorkspaceShell";
+import { ImageFullscreen } from "../../ui/ImageFullscreen";
+import { WorkspaceHeader } from "../../ui/WorkspaceShell";
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from "react";
+import { ArrowUp, Image, LoaderCircle, SlidersHorizontal, Square, X } from "lucide-react";
 import type { JsonRecord, ProductionApi } from "../../lib/api/client";
 import "./ChatWorkspace.css";
 
@@ -11,6 +16,12 @@ type ModelOption = { id: string; ad: string; hazir?: boolean; gorsel_hazir?: boo
 type JobState = "queued" | "running" | "stopping" | "done" | "error" | "cancelled";
 type ActiveJob = { id: string; state: JobState; message: string };
 type LibraryImage = { ad: string; url: string; thumb?: string };
+type LiveMetrics = { tokens?: number; tokensPerSecond?: number; elapsedSeconds?: number };
+type MarkdownBlock =
+  | { type: "paragraph" | "quote"; text: string }
+  | { type: "heading"; level: 1 | 2 | 3; text: string }
+  | { type: "list"; ordered: boolean; items: string[] }
+  | { type: "code"; language: string; text: string };
 
 const MAX_IMAGES = 6;
 const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
@@ -28,8 +39,9 @@ export function messageText(value: unknown): string {
   return "";
 }
 
-export function estimateContextTokens(messages: ChatMessage[]): number {
-  return messages.reduce((total, message) => total + Math.ceil(message.content.length / 4) + (message.images?.length ?? 0) * 320 + 48, 0);
+export function estimateContextTokens(messages: ChatMessage[], pendingText = "", pendingImages = 0): number {
+  return messages.reduce((total, message) => total + Math.ceil(message.content.length / 4) + (message.images?.length ?? 0) * 320 + 48, 0)
+    + Math.ceil(pendingText.length / 4) + pendingImages * 320;
 }
 
 function storedModel(): string {
@@ -92,6 +104,134 @@ function mapJobStatus(value: unknown): JobState {
   return "running";
 }
 
+function positiveNumber(value: unknown): number | undefined {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : undefined;
+}
+
+function parseMarkdownBlocks(value: string): MarkdownBlock[] {
+  const lines = value.replace(/\r/g, "").split("\n");
+  const blocks: MarkdownBlock[] = [];
+  let index = 0;
+  const isSpecial = (line: string) => /^\s*```/.test(line) || /^#{1,3}\s+/.test(line)
+    || /^\s*>/.test(line) || /^\s*(?:[-*+]|\d+[.)])\s+/.test(line);
+
+  while (index < lines.length) {
+    const line = lines[index];
+    if (!line.trim()) { index += 1; continue; }
+
+    const fence = line.match(/^\s*```\s*([\w+#.-]*)\s*$/);
+    if (fence) {
+      index += 1;
+      const code: string[] = [];
+      while (index < lines.length && !/^\s*```\s*$/.test(lines[index])) code.push(lines[index++]);
+      if (index < lines.length) index += 1;
+      blocks.push({ type: "code", language: fence[1].toLowerCase(), text: code.join("\n") });
+      continue;
+    }
+
+    const heading = line.match(/^(#{1,3})\s+(.*)$/);
+    if (heading) {
+      blocks.push({ type: "heading", level: heading[1].length as 1 | 2 | 3, text: heading[2] });
+      index += 1;
+      continue;
+    }
+
+    if (/^\s*>/.test(line)) {
+      const quote: string[] = [];
+      while (index < lines.length && /^\s*>/.test(lines[index])) quote.push(lines[index++].replace(/^\s*>\s?/, ""));
+      blocks.push({ type: "quote", text: quote.join("\n") });
+      continue;
+    }
+
+    const firstList = line.match(/^\s*(?:([-*+])|(\d+)[.)])\s+(.*)$/);
+    if (firstList) {
+      const ordered = !!firstList[2];
+      const items: string[] = [];
+      while (index < lines.length) {
+        const item = lines[index].match(/^\s*(?:([-*+])|(\d+)[.)])\s+(.*)$/);
+        if (!item || (!!item[2]) !== ordered) break;
+        items.push(item[3]);
+        index += 1;
+      }
+      blocks.push({ type: "list", ordered, items });
+      continue;
+    }
+
+    const paragraph: string[] = [];
+    while (index < lines.length && lines[index].trim() && !isSpecial(lines[index])) paragraph.push(lines[index++]);
+    if (paragraph.length) blocks.push({ type: "paragraph", text: paragraph.join("\n") });
+  }
+  return blocks;
+}
+
+function safeExternalHref(value: string): string | null {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
+  } catch { return null; }
+}
+
+function renderInlineMarkdown(value: string, keyPrefix: string): ReactNode[] {
+  const result: ReactNode[] = [];
+  const tokenPattern = /\*\*\*[^*\n]+\*\*\*|\*\*[^*\n]+\*\*|__[^_\n]+__|`[^`\n]+`|\*[^*\n]+\*|_[^_\n]+_|\[[^\]\n]+\]\(https?:\/\/[^\s)<>]+\)/g;
+  let cursor = 0;
+  for (const match of value.matchAll(tokenPattern)) {
+    const token = match[0];
+    const start = match.index ?? cursor;
+    if (start > cursor) result.push(value.slice(cursor, start));
+    const key = `${keyPrefix}-${start}`;
+    const link = token.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)<>]+)\)$/);
+    if (link) {
+      const href = safeExternalHref(link[2]);
+      result.push(href ? <a key={key} href={href} target="_blank" rel="noopener noreferrer">{link[1]}</a> : link[1]);
+    } else if (token.startsWith("***")) result.push(<strong key={key}><em>{token.slice(3, -3)}</em></strong>);
+    else if (token.startsWith("**")) result.push(<strong key={key}>{token.slice(2, -2)}</strong>);
+    else if (token.startsWith("__")) result.push(<strong key={key}>{token.slice(2, -2)}</strong>);
+    else if (token.startsWith("`")) result.push(<code key={key}>{token.slice(1, -1)}</code>);
+    else if (token.startsWith("*")) result.push(<em key={key}>{token.slice(1, -1)}</em>);
+    else result.push(<em key={key}>{token.slice(1, -1)}</em>);
+    cursor = start + token.length;
+  }
+  if (cursor < value.length) result.push(value.slice(cursor));
+  return result;
+}
+
+export function ChatMarkdown({ content }: { content: string }) {
+  const [copiedCode, setCopiedCode] = useState<number | null>(null);
+  const blocks = useMemo(() => parseMarkdownBlocks(content), [content]);
+
+  const copyCode = async (text: string, index: number) => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard is unavailable");
+      await navigator.clipboard.writeText(text);
+      setCopiedCode(index);
+      window.setTimeout(() => setCopiedCode((current) => current === index ? null : current), 1200);
+    } catch { setCopiedCode(null); }
+  };
+
+  return <div className="chat-markdown">
+    {blocks.map((block, index) => {
+      const inline = (text: string) => renderInlineMarkdown(text, `block-${index}`);
+      if (block.type === "code") return <section className="chat-code-block" key={index}>
+        <header>{block.language && <span>{block.language}</span>}<button type="button" aria-label={copiedCode === index ? "Kod kopyalandı" : "Kodu kopyala"} onClick={() => void copyCode(block.text, index)}>{copiedCode === index ? "✓" : "⧉"}</button></header>
+        <pre><code>{block.text}</code></pre>
+      </section>;
+      if (block.type === "heading") {
+        if (block.level === 1) return <h1 key={index}>{inline(block.text)}</h1>;
+        if (block.level === 2) return <h2 key={index}>{inline(block.text)}</h2>;
+        return <h3 key={index}>{inline(block.text)}</h3>;
+      }
+      if (block.type === "quote") return <blockquote key={index}>{inline(block.text)}</blockquote>;
+      if (block.type === "list") {
+        const List = block.ordered ? "ol" : "ul";
+        return <List key={index}>{block.items.map((item, itemIndex) => <li key={itemIndex}>{inline(item)}</li>)}</List>;
+      }
+      return <p key={index}>{inline(block.text)}</p>;
+    })}
+  </div>;
+}
+
 export function ChatWorkspace({ api, initialModel }: Props) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [savedChats, setSavedChats] = useState<SavedChat[]>([]);
@@ -99,6 +239,8 @@ export function ChatWorkspace({ api, initialModel }: Props) {
   const [modelOptions, setModelOptions] = useState<ModelOption[]>([]);
   const [modelId, setModelId] = useState(initialModel || storedModel());
   const [measuredContext, setMeasuredContext] = useState<number | null>(null);
+  const [serverContextLimit, setServerContextLimit] = useState(8000);
+  const [liveMetrics, setLiveMetrics] = useState<LiveMetrics | null>(null);
   const [draft, setDraft] = useState("");
   const [images, setImages] = useState<ChatImage[]>([]);
   const [activeJob, setActiveJob] = useState<ActiveJob | null>(null);
@@ -108,12 +250,26 @@ export function ChatWorkspace({ api, initialModel }: Props) {
   const [notice, setNotice] = useState("");
   const [search, setSearch] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
+  const active = useWorkspaceActive("chat");
+  useOverlayScrollLock(historyOpen && active, "(max-width: 780px)");
+  const swipeHistory = useSwipeToClose(() => setHistoryOpen(false));
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [promptEditing, setPromptEditing] = useState(false);
+  useOverlayScrollLock(promptEditing && active);
+  const [fullscreenImage, setFullscreenImage] = useState("");
   const [imageBusy, setImageBusy] = useState(false);
   const [library, setLibrary] = useState<LibraryImage[]>([]);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const chatSelectionSequence = useRef(0);
   const history = useMemo(() => savedChats.filter((chat) => titleFor(chat).toLocaleLowerCase("tr").includes(search.toLocaleLowerCase("tr"))), [savedChats, search]);
+  const selectedModel = modelOptions.find((model) => model.id === modelId);
+  const contextLimit = positiveNumber(selectedModel?.tuning_defaults?.context) ?? serverContextLimit;
+  const contextUsed = measuredContext ?? estimateContextTokens(messages, draft, images.length);
+  const contextPercent = contextLimit > 0 ? Math.min(100, Math.round(contextUsed / contextLimit * 100)) : 0;
 
   const loadChats = useCallback(async () => {
     const data = await api.post<JsonRecord>("/api/sohbetler", {});
@@ -127,6 +283,8 @@ export function ChatWorkspace({ api, initialModel }: Props) {
       .then(([status, chats]) => {
         if (!alive) return;
         const options = Array.isArray(status.llm_models) ? status.llm_models as ModelOption[] : [];
+        const llm = status.llm && typeof status.llm === "object" ? status.llm as JsonRecord : {};
+        setServerContextLimit(positiveNumber(llm.calisan_ctx) ?? positiveNumber(llm.ctx) ?? 8000);
         setModelOptions(options);
         setModelId((current) => initialModel || (options.some(model => model.id === current) ? current : options.find((model) => model.hazir)?.id || options[0]?.id || ""));
         setSavedChats(Array.isArray(chats.sohbetler) ? chats.sohbetler as SavedChat[] : []);
@@ -155,8 +313,12 @@ export function ChatWorkspace({ api, initialModel }: Props) {
 
   const newChat = () => {
     if (busy) return;
+    chatSelectionSequence.current += 1;
+    setLoading(false);
     setSelectedChatId(null);
     setMessages([]);
+    setMeasuredContext(null);
+    setLiveMetrics(null);
     setDraft("");
     setImages([]);
     setError("");
@@ -165,17 +327,21 @@ export function ChatWorkspace({ api, initialModel }: Props) {
 
   const selectChat = async (id: string) => {
     if (busy) return;
+    const requestSequence = ++chatSelectionSequence.current;
     setLoading(true);
     setError("");
     try {
       const chat = await api.post<SavedChat>(`/api/sohbetler?id=${encodeURIComponent(id)}`, {});
+      if (requestSequence !== chatSelectionSequence.current) return;
       setSelectedChatId(chat.id);
       setMessages((chat.mesajlar ?? []).map((message) => restoreSavedMessage(message as ChatMessage & { resim?: string })));
+      setMeasuredContext(null);
+      setLiveMetrics(null);
       setNotice("");
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Sohbet açılamadı.");
+      if (requestSequence === chatSelectionSequence.current) setError(reason instanceof Error ? reason.message : "Sohbet açılamadı.");
     } finally {
-      setLoading(false);
+      if (requestSequence === chatSelectionSequence.current) setLoading(false);
     }
   };
 
@@ -222,13 +388,21 @@ export function ChatWorkspace({ api, initialModel }: Props) {
         if (!alive) return;
         const state = mapJobStatus(result.durum);
         const partial = result.sonuc && typeof result.sonuc === "object" ? result.sonuc as JsonRecord : {};
+        const progress = result.ilerleme && typeof result.ilerleme === "object" ? result.ilerleme as JsonRecord : {};
+        const live = result.llm_canli && typeof result.llm_canli === "object" ? result.llm_canli as JsonRecord : {};
         if (state === "running" && typeof partial.parca === "string") {
           setMessages((current) => current.map((message, index) => index === current.length - 1 && message.role === "assistant"
             ? { ...message, content: partial.parca as string, thinking: typeof partial.dusunme === "string" ? partial.dusunme : message.thinking }
             : message));
         }
-        const promptTokens = Number(partial.prompt_token ?? partial.prompt_tokens);
+        const promptTokens = Number(live.prompt_token ?? partial.prompt_token ?? partial.prompt_tokens);
         if (Number.isFinite(promptTokens) && promptTokens > 0) setMeasuredContext(promptTokens);
+        const phaseNames: Record<string, string> = { hazirlik: "Model hazırlanıyor", prompt: "İstek işleniyor", uretim: "Yanıt yazılıyor" };
+        const stage = String(progress.calisan ?? phaseNames[String(live.faz ?? "")] ?? (state === "queued" ? "Kuyrukta bekliyor" : "Yanıt hazırlanıyor"));
+        const tokenCount = positiveNumber(live.token ?? partial.token);
+        const tokensPerSecond = positiveNumber(live.tok_s ?? partial.tok_s);
+        const elapsedSeconds = positiveNumber(live.gecen_sn ?? result.gecen ?? (Number(partial.sure_ms) > 0 ? Number(partial.sure_ms) / 1000 : undefined));
+        if (tokenCount || tokensPerSecond || elapsedSeconds) setLiveMetrics({ tokens: tokenCount, tokensPerSecond, elapsedSeconds });
         if (state === "done") {
           const answer = String(partial.yanit ?? "");
           const reasoning = typeof partial.reasoning_content === "string" ? partial.reasoning_content : undefined;
@@ -250,9 +424,8 @@ export function ChatWorkspace({ api, initialModel }: Props) {
           setActiveJob(null);
           return;
         }
-        const progress = result.ilerleme && typeof result.ilerleme === "object" ? result.ilerleme as JsonRecord : {};
-        const phase = String(progress.calisan ?? (state === "queued" ? "Kuyrukta bekliyor" : "Yanıt hazırlanıyor"));
-        setActiveJob((job) => job?.id === activeJob.id ? { ...job, state, message: phase } : job);
+        const queueSuffix = state === "queued" && result.sira ? ` · sıra ${result.sira}` : "";
+        setActiveJob((job) => job?.id === activeJob.id ? { ...job, state, message: `${stage}${queueSuffix}` } : job);
       } catch (reason) {
         if (!alive) return;
         setError(reason instanceof Error ? reason.message : "İş durumu okunamadı.");
@@ -269,6 +442,8 @@ export function ChatWorkspace({ api, initialModel }: Props) {
     setBusy(true);
     setError("");
     setNotice("");
+    setMeasuredContext(null);
+    setLiveMetrics(null);
     const userText = draft.trim();
     const nextMessages: ChatMessage[] = [...messages, { role: "user", content: userText, images: images.map((image) => image.dataUrl) }];
     setMessages([...nextMessages, { role: "assistant", content: "" }]);
@@ -298,7 +473,7 @@ export function ChatWorkspace({ api, initialModel }: Props) {
     if (busy || messages[index]?.role !== "assistant") return;
     const before = messages.slice(0, index);
     if (!before.length) return;
-    setBusy(true); setError(""); setMessages([...before, { role: "assistant", content: "" }]);
+    setBusy(true); setError(""); setMeasuredContext(null); setLiveMetrics(null); setMessages([...before, { role: "assistant", content: "" }]);
     try { await enqueueChat(before, messages[index].requestExtra ?? {}, index === messages.length - 1 ? selectedChatId : null); }
     catch (reason) {
       setBusy(false); setMessages(before);
@@ -363,11 +538,9 @@ export function ChatWorkspace({ api, initialModel }: Props) {
     void handleFiles(event.dataTransfer.files);
   };
 
-  return <section className="chat-workspace" aria-labelledby="chat-title">
-    <aside className={`chat-sidebar${historyOpen ? " chat-sidebar--open" : ""}`} aria-label="Sohbet geçmişi">
-      <div className="chat-sidebar__head"><div><p className="eyebrow">ÇALIŞMA ALANI</p><h2>Sohbetler</h2></div><button className="chat-icon-btn chat-sidebar__close" onClick={() => setHistoryOpen(false)} aria-label="Sohbet listesini kapat"><X size={17}/></button></div>
-      <button className="chat-new" onClick={newChat} disabled={busy}>＋ Yeni sohbet</button>
-      <label className="chat-search"><span className="sr-only">Sohbet ara</span><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Sohbet ara…" /></label>
+  return <section className="chat-workspace" aria-label="Sohbet">
+    <aside {...swipeHistory} className={`chat-sidebar${historyOpen ? " chat-sidebar--open" : ""}`} aria-label="Sohbet geçmişi">
+      <div className="chat-history-toolbar"><button className="chat-icon-btn chat-sidebar__close" onClick={() => setHistoryOpen(false)} aria-label="Sohbet listesini kapat"><X size={17}/></button><label className="chat-search"><span className="sr-only">Sohbet ara</span><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Sohbet ara…" /></label><button className="chat-icon-btn" onClick={newChat} disabled={busy} aria-label="Yeni sohbet">＋</button></div>
       <div className="chat-list" aria-live="polite">
         {loading && <p className="chat-empty">Sohbetler yükleniyor…</p>}
         {!loading && history.length === 0 && <p className="chat-empty">{search ? "Eşleşen sohbet yok." : "Henüz kaydedilmiş sohbet yok."}</p>}
@@ -382,51 +555,41 @@ export function ChatWorkspace({ api, initialModel }: Props) {
     </aside>
 
     <div className="chat-main">
-      <header className="chat-heading">
-        <button className="chat-icon-btn chat-history-toggle" onClick={() => setHistoryOpen(true)} aria-label="Sohbet geçmişini aç">☰</button>
-        <div><p className="eyebrow">METİN VE GÖRSELLE ÇALIŞ</p><h1 id="chat-title">Sohbet stüdyosu</h1></div>
-        <label className="chat-model"><span>LLM</span><select aria-label="Sohbet LLM modeli" value={modelId} onChange={(event) => setModelId(event.target.value)} disabled={busy}>
-          {!modelOptions.length && <option value="">Model bilgisi yükleniyor</option>}
-          {modelOptions.map((model) => <option key={model.id} value={model.id}>{model.ad}{model.hazir ? "" : " · kurulu değil"}</option>)}
-        </select></label><div className="chat-context" title={measuredContext === null ? "Yaklaşık bağlam kullanımı" : "Sunucudan ölçülen prompt tokeni"}><span>Bağlam</span><b>{measuredContext ?? estimateContextTokens(messages)}</b><small>{measuredContext === null ? "tahmini token" : "ölçülen token"}</small></div>
-      </header>
-
+      <WorkspaceHeader section="chat"><button type="button" onClick={() => setHistoryOpen(true)} aria-label="Sohbet geçmişini aç">Geçmiş</button><select aria-label="Sohbet LLM modeli" value={modelId} onChange={(event) => setModelId(event.target.value)} disabled={busy}>{!modelOptions.length && <option value="">Model yükleniyor</option>}{modelOptions.map(model => <option key={model.id} value={model.id}>{model.ad}{model.hazir ? "" : " · kurulu değil"}</option>)}</select><span className="workspace-header-count" role="progressbar" aria-label="Bağlam kullanımı" aria-valuemin={0} aria-valuemax={100} aria-valuenow={contextPercent} title={`${measuredContext === null ? "Yaklaşık" : "Ölçülen"} bağlam: ${contextUsed} / ${contextLimit} token`}>{contextPercent}%</span></WorkspaceHeader>
       {error && <div className="chat-alert" role="alert">{error}</div>}
       {notice && <p className="chat-notice" role="status">{notice}</p>}
 
       <div className="chat-transcript" aria-live="polite" aria-label="Sohbet mesajları">
-        {messages.length === 0 && <div className="chat-welcome"><span aria-hidden="true">✳</span><p className="eyebrow">SOHBET STÜDYOSU</p><h2>Bir fikirle başlayalım</h2><p>Model, görsel referanslarını ve mesaj geçmişini birlikte kullanabilir.</p><div className="chat-suggestions"><button onClick={() => setDraft("Bu fikri daha ayrıntılı anlat: ")}>Bir fikri geliştir</button><button onClick={() => setDraft("Bu görselde neler görüyorsun?")}>Bir görseli incele</button></div></div>}
         {messages.map((message, index) => <article className={`chat-message chat-message--${message.role}`} key={`${index}-${message.role}`}>
           <div className="chat-message__avatar" aria-hidden="true">{message.role === "assistant" ? "✳" : "S"}</div>
           <div className="chat-message__body"><div className="chat-message__label">{message.role === "assistant" ? "Asistan" : "Sen"}</div>
-            {message.images?.map((image, imageIndex) => <img className="chat-message__image" src={image} alt={`Eklenen görsel ${imageIndex + 1}`} key={imageIndex}/>)}
+            {message.images?.map((image, imageIndex) => <img className="chat-message__image" src={image} alt={`Eklenen görsel ${imageIndex + 1}`} key={imageIndex} role="button" tabIndex={0} onClick={event => { const zone = imageClickZone(event); const all = messages.flatMap(message => message.images ?? []); const index = all.indexOf(image); if (zone === 0) setFullscreenImage(image); else if (index >= 0 && all[index + zone]) setFullscreenImage(all[index + zone]); }} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setFullscreenImage(image); } }}/>)}
             {message.role === "assistant" && index === messages.length - 1 && busy && !message.content
               ? <div className="chat-thinking"><LoaderCircle size={15} className="chat-spinner"/> Yanıt hazırlanıyor…</div>
-              : <p className="chat-message__text">{message.content}</p>}
+              : message.role === "assistant" ? <ChatMarkdown content={message.content}/> : <p className="chat-message__text">{message.content}</p>}
             {message.thinking && <details className="chat-thinking-details"><summary>Düşünme kaydı</summary><p>{message.thinking}</p></details>}
             {message.role === "assistant" && message.content && !busy && <div className="chat-message__actions"><button className="chat-message__retry" onClick={() => void regenerate(index)}>↻ Yeniden üret</button><button className="chat-message__retry" onClick={() => { void (navigator.clipboard?.writeText(message.content) ?? Promise.reject(new Error("clipboard unavailable"))).then(() => setNotice("Yanıt panoya kopyalandı.")).catch(() => setError("Panoya kopyalama izni verilmedi.")); }}>⧉ Kopyala</button></div>}
           </div>
         </article>)}
-        {activeJob && <div className="chat-job-state" role="status"><LoaderCircle size={14} className="chat-spinner"/>{activeJob.message}</div>}
+        {activeJob && <div className="chat-job-state" role="status"><LoaderCircle size={14} className="chat-spinner"/><span>{activeJob.message}</span>{liveMetrics && <small>{[liveMetrics.tokens != null ? `${liveMetrics.tokens} token` : "", liveMetrics.tokensPerSecond != null ? `${liveMetrics.tokensPerSecond} tok/sn` : "", liveMetrics.elapsedSeconds != null ? `${liveMetrics.elapsedSeconds.toFixed(1)} sn` : ""].filter(Boolean).join(" · ")}</small>}</div>}
       </div>
 
-      <div className={`chat-composer-wrap${dragging ? " chat-composer-wrap--dragging" : ""}`} onDragEnter={(event) => { if (event.dataTransfer.types.includes("Files")) { event.preventDefault(); setDragging(true); } }} onDragOver={(event) => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }} onDrop={onDrop}>
+      <div className={`chat-composer-wrap${dragging ? " chat-composer-wrap--dragging" : ""}${promptEditing ? " chat-composer-wrap--editing" : ""}`} onDragEnter={(event) => { if (event.dataTransfer.types.includes("Files")) { event.preventDefault(); setDragging(true); } }} onDragOver={(event) => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }} onDrop={onDrop}>
         {images.length > 0 && <div className="chat-attachments" aria-label="Eklenecek görseller">{images.map((image, index) => <div className="chat-attachment" key={`${image.name}-${index}`}>
           <img src={image.dataUrl} alt=""/><span>{image.name}</span><button className="chat-icon-btn" onClick={() => setImages((current) => current.filter((_, itemIndex) => itemIndex !== index))} aria-label={`${image.name} görselini kaldır`}><X size={14}/></button>
         </div>)}</div>}
         {libraryOpen && <div className="chat-library" role="dialog" aria-label="Kütüphaneden görsel seç">{library.length ? library.map((item) => <button key={item.ad} onClick={() => void selectLibraryImage(item)} disabled={imageBusy || images.length >= MAX_IMAGES}><img src={item.thumb || item.url} alt=""/><span>{item.ad}</span></button>) : <p>Kütüphanede görsel yok.</p>}</div>}
         {dragging && <div className="chat-drop-hint">Görselleri mesaja eklemek için bırak</div>}
-        <div className="chat-composer"><label className="sr-only" htmlFor="chat-message">Mesaj</label><textarea id="chat-message" rows={2} placeholder="Mesajını yaz…" value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={onPaste} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }} disabled={busy}/>
-          <div className="chat-composer__actions"><input ref={fileInput} type="file" accept="image/jpeg,image/png,image/webp" multiple hidden onChange={(event) => void handleFiles(event.target.files)}/>
-            <button className="chat-icon-btn" onClick={() => fileInput.current?.click()} aria-label="Sohbete görsel ekle" disabled={busy || imageBusy || images.length >= MAX_IMAGES}>＋</button>
-            {images.length > 0 && <span className="chat-composer__hint">{images.length}/{MAX_IMAGES} görsel</span>}
-            <button className="chat-text-action" onClick={() => void openLibrary()} disabled={busy || imageBusy || images.length >= MAX_IMAGES}>Kütüphaneden ekle</button>
-            <button className="chat-text-action" onClick={() => void convertChatToPrompt()} disabled={busy || !messages.length}>Sohbetten prompt üret</button>
-            {busy ? <button className="chat-send chat-send--stop" onClick={() => void cancelJob()} disabled={!activeJob || activeJob.state === "stopping"} aria-label="Yanıtı durdur"><Square size={14} fill="currentColor"/> Durdur</button> : <button className="chat-send" onClick={() => void send()} disabled={(!draft.trim() && !images.length) || imageBusy}>↑ Gönder</button>}
-          </div>
+        <div className="chat-composer">
+          <button type="button" className="chat-compact-icon" aria-label="Ek seçenekler" aria-expanded={toolsOpen} onMouseDown={event => event.preventDefault()} onClick={() => { setToolsOpen(value => !value); setAddOpen(false); setSettingsOpen(false); }}>⋯</button>
+          {toolsOpen && <><div className="chat-menu-wrap"><button type="button" className="chat-compact-icon" aria-label="Referans ekle" aria-expanded={addOpen} onMouseDown={event => event.preventDefault()} onClick={() => { setAddOpen(value => !value); setSettingsOpen(false); }} disabled={busy || imageBusy || images.length >= MAX_IMAGES}>+</button>{addOpen && <div className="chat-compact-popover"><button type="button" onClick={() => { setAddOpen(false); fileInput.current?.click(); }}><Image size={15}/> Fotoğraf seç</button><button type="button" onClick={() => { setAddOpen(false); void openLibrary(); }}><Image size={15}/> Kütüphaneden seç</button></div>}</div><div className="chat-menu-wrap"><button type="button" className="chat-compact-icon" aria-label="Sohbet ayarları" aria-expanded={settingsOpen} onMouseDown={event => event.preventDefault()} onClick={() => { setSettingsOpen(value => !value); setAddOpen(false); }}><SlidersHorizontal size={16}/></button>{settingsOpen && <div className="chat-compact-popover"><button type="button" onClick={() => { setSettingsOpen(false); void convertChatToPrompt(); }} disabled={busy || !messages.length}>Sohbetten prompt üret</button></div>}</div></>}
+          <input ref={fileInput} type="file" accept="image/jpeg,image/png,image/webp" multiple hidden onChange={(event) => void handleFiles(event.target.files)}/>
+          <label className="sr-only" htmlFor="chat-message">Mesaj</label><textarea id="chat-message" rows={1} placeholder="Mesajını yaz…" value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={onPaste} onFocus={() => setPromptEditing(true)} onBlur={() => setPromptEditing(false)} onKeyDown={(event) => { if (event.key === "Escape") event.currentTarget.blur(); if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.blur(); void send(); } }} disabled={busy}/>
+          {busy ? <button type="button" className="chat-compact-send chat-compact-send--stop" onClick={() => void cancelJob()} disabled={!activeJob || activeJob.state === "stopping"} aria-label="Yanıtı durdur"><Square size={13} fill="currentColor"/></button> : <button type="button" className="chat-compact-send" onClick={() => void send()} disabled={(!draft.trim() && !images.length) || imageBusy} aria-label="Gönder"><ArrowUp size={16}/></button>}
         </div>
       </div>
     </div>
+    {fullscreenImage && <ImageFullscreen src={fullscreenImage} onClose={() => setFullscreenImage("")} onStep={direction => { const all = messages.flatMap(message => message.images ?? []); const index = all.indexOf(fullscreenImage); const next = all[index + direction]; if (index >= 0 && next) setFullscreenImage(next); }}/>}
     {historyOpen && <button className="chat-scrim" aria-label="Sohbet geçmişini kapat" onClick={() => setHistoryOpen(false)}/>}
   </section>;
 }

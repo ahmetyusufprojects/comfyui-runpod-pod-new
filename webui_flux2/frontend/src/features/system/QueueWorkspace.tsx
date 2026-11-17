@@ -1,3 +1,4 @@
+import { WorkspaceHeader } from "../../ui/WorkspaceShell";
 import { useCallback, useEffect, useState } from "react";
 import { Ban, CircleAlert, LoaderCircle, RefreshCw, Trash2, Workflow } from "lucide-react";
 import type { JsonRecord } from "../../lib/api/client";
@@ -51,10 +52,8 @@ export function QueueWorkspace({ api }: { api: Api }) {
 
   const active = jobs.filter((job) => activeStates.has(job.durum));
   const waiting = active.filter((job) => job.durum === "kuyrukta");
-  return <section className="feature-page queue-workspace" aria-labelledby="queue-title">
-    <header className="feature-heading"><div><p className="eyebrow">ARKA PLAN İŞLERİ</p><h1 id="queue-title">İş kuyruğu</h1><p>İşler sayfa değiştirsen de sunucuda sürer.</p></div>
-      <div className="feature-heading__actions"><button className="button" type="button" onClick={() => void refresh()} disabled={loading}><RefreshCw size={15}/> Yenile</button>
-        <button className="button button--danger" type="button" onClick={() => void clearWaiting()} disabled={!waiting.length || busy === "clear"}><Trash2 size={15}/> Bekleyenleri temizle</button></div></header>
+  return <section className="feature-page queue-workspace" aria-label="İş kuyruğu">
+    <WorkspaceHeader section="queue"><h1 className="workspace-header-label">İş kuyruğu</h1><button type="button" onClick={() => void refresh()} disabled={loading} aria-label="Yenile" title="Yenile"><RefreshCw size={15}/></button><button type="button" onClick={() => void clearWaiting()} disabled={!waiting.length || busy === "clear"}><Trash2 size={15}/> <span>Bekleyenleri temizle</span></button></WorkspaceHeader>
     {error && <div className="feature-alert" role="alert"><CircleAlert size={16}/>{error}</div>}
     <div className="feature-stat-row" aria-label="Kuyruk özeti">
       <div className="feature-stat"><span>Çalışan ve sıradaki</span><b>{active.length}</b></div>

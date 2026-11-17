@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ProductionWorkspace } from "./ProductionWorkspace";
 import type { ProductionApi } from "../../lib/api/client";
 
@@ -22,7 +22,7 @@ function fakeApi(overrides: Partial<ProductionApi> = {}): ProductionApi {
 }
 async function ready(api: ProductionApi) {
   render(<ProductionWorkspace api={api}/>);
-  await screen.findByRole("heading",{name:"Üretim alanı"});
+  await screen.findByRole("button",{name:"Geçmiş"});
 }
 
 describe("React üretim alanı",()=>{
@@ -33,7 +33,7 @@ describe("React üretim alanı",()=>{
     expect(screen.getByLabelText("Kullanıcı adı")).toBeRequired();
   });
 
-  it("giriş ve kasa kilidi durumlarını ayırır",async()=>{
+  it("giriş ve kasa kilidi durumlarını ayırır ve parolayı göstermeyi sunar",async()=>{
     const loginApi=fakeApi({me:vi.fn().mockRejectedValue(new Error("Sunucu HTTP 401 yanıtı verdi."))});
     const {unmount}=render(<ProductionWorkspace api={loginApi}/>);
     expect(await screen.findByRole("heading",{name:"Tekrar hoş geldin"})).toBeInTheDocument();
@@ -42,19 +42,40 @@ describe("React üretim alanı",()=>{
     render(<ProductionWorkspace api={vaultApi}/>);
     expect(await screen.findByRole("heading",{name:"Kasayı aç"})).toBeInTheDocument();
     expect(screen.getByLabelText("Kasa parolası")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button",{name:"Parolayı göster"}));
+    expect(screen.getByLabelText("Kasa parolası")).toHaveAttribute("type","text");
   });
 
   it("görsel/video seçimini ve sunucu hazır durumunu yansıtır",async()=>{
     await ready(fakeApi());
-    expect(screen.getByRole("tab",{name:/Görsel/})).toHaveAttribute("aria-selected","true");
-    fireEvent.click(screen.getByRole("tab",{name:/Video/}));
-    expect(screen.getByRole("tab",{name:/Video/})).toHaveAttribute("aria-selected","true");
-    fireEvent.click(screen.getByRole("button",{name:"Ayarlar"}));
-    expect(screen.getByRole("option",{name:"Wan video · hazır"})).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button",{name:/Görsel/}));
+    const headerModes=within(screen.getByRole("group",{name:"Üretim türü"}));
+    expect(headerModes.getByRole("button",{name:"Görsel",pressed:true})).toBeInTheDocument();
+    fireEvent.click(headerModes.getByRole("button",{name:"Video",pressed:false}));
+    expect(headerModes.getByRole("button",{name:"Video",pressed:true})).toBeInTheDocument();
+    await waitFor(()=>expect(screen.getByLabelText("Video modeli")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button",{name:"Geçmiş"}));
+    const historyPanel = screen.getByRole("complementary",{name:"Görsel geçmişi"});
+    expect(historyPanel).toBeVisible();
+    fireEvent.keyDown(window,{key:"Escape"});
+    expect(historyPanel).not.toBeVisible();
+    fireEvent.click(headerModes.getByRole("button",{name:"Görsel",pressed:false}));
     const pendingModel = screen.getByLabelText("Görsel modeli").querySelector('option[value="image-wait"]');
     expect(pendingModel).toBeInTheDocument();
     expect(pendingModel).toHaveTextContent("indirilmedi");
+  });
+
+  it("prompt odağında ek composer kontrollerini gizler, gönder düğmesini tutar ve Escape ile kapatır",async()=>{
+    await ready(fakeApi());
+    const prompt=screen.getByRole("textbox",{name:"İsteğini yaz"});
+    fireEvent.click(screen.getByRole("button",{name:"Ek seçenekler"}));
+    fireEvent.focus(prompt);
+    expect(prompt.closest(".composer")).toHaveClass("composer--prompt-editing");
+    expect(screen.getByRole("button",{name:"Referans ekle"}).parentElement).toHaveClass("is-hidden");
+    expect(screen.getByRole("button",{name:"Üretim ayarları"})).toHaveClass("is-hidden");
+    expect(screen.getByRole("button",{name:"Üret"})).toBeInTheDocument();
+    expect(screen.getByRole("button",{name:"Durdur"})).toHaveClass("is-hidden");
+    fireEvent.keyDown(prompt,{key:"Escape"});
+    expect(prompt.closest(".composer")).not.toHaveClass("composer--prompt-editing");
   });
 
   it("eski istek alanlarıyla kuyruğa gönderir ve durdurma çağrısı yapar",async()=>{
@@ -71,11 +92,57 @@ describe("React üretim alanı",()=>{
     await waitFor(()=>expect(api.post).toHaveBeenCalledWith("/api/is/iptal",{is_id:"synthetic-job"}));
   });
 
+  it("üretim geçmişinde küçük resimlerle arama ve favori filtresini açar, seçilen görseli sahnede gösterir",async()=>{
+    const api=fakeApi({
+      get:vi.fn().mockImplementation((path:string)=>path.startsWith("/api/gecmis?")
+        ? Promise.resolve({ toplam:1, kayitlar:[{ kayit:"synthetic-record", dosya:"synthetic.png", tur:"goruntu", url:"/gecmis/synthetic.png", thumb:"/gecmis/synthetic-thumb.jpg", prompt:"Sentetik test sahnesi", model:"z_image", yildiz:false }] })
+        : Promise.resolve({ durum:"calisiyor", ilerleme:{oran:0} })),
+    });
+    await ready(api);
+    fireEvent.click(screen.getByRole("button",{name:"Geçmiş"}));
+    const thumbnail = await screen.findByRole("button",{name:"Görseli aç"});
+    expect(thumbnail.querySelector("img")).not.toBeNull();
+    expect(screen.queryByText("Sentetik test sahnesi")).not.toBeInTheDocument();
+    expect(thumbnail.querySelector("img")).toHaveAttribute("src","/gecmis/synthetic-thumb.jpg");
+    fireEvent.click(screen.getByRole("button",{name:"Yalnızca favoriler"}));
+    await waitFor(()=>expect(api.get).toHaveBeenCalledWith(expect.stringContaining("favoriler=1"),expect.any(AbortSignal)));
+    fireEvent.click(thumbnail);
+    expect(document.querySelector(".media-stage__media")).toHaveAttribute("src","/gecmis/synthetic.png");
+    expect(document.querySelector("#production-history-panel")).toHaveAttribute("hidden");
+  });
+
+  it("composer ayar düğmesi üretim ayarlarını açar ve negatif prompt burada düzenlenir",async()=>{
+    const api=fakeApi();
+    const onOpenLibrary=vi.fn();
+    render(<ProductionWorkspace api={api} embedded onOpenLibrary={onOpenLibrary}/>);
+    await screen.findByRole("button",{name:"Geçmiş"});
+    fireEvent.click(screen.getByRole("button",{name:"Ek seçenekler"}));
+    fireEvent.click(screen.getByRole("button",{name:"Üretim ayarları"}));
+    expect(screen.getByRole("complementary",{name:"Üretim ayarları"})).toHaveClass("is-open");
+    const negativePrompt=screen.getByRole("textbox",{name:"Negatif prompt"});
+    fireEvent.change(negativePrompt,{target:{value:"blur, artifacts"}});
+    expect(negativePrompt).toHaveValue("blur, artifacts");
+  });
+
+  it("referans seçimini ve önizlemesini gösterir",async()=>{
+    const api=fakeApi();
+    const onOpenLibrary=vi.fn();
+    render(<ProductionWorkspace api={api} embedded onOpenLibrary={onOpenLibrary}/>);
+    await screen.findByRole("button",{name:"Geçmiş"});
+    fireEvent.click(screen.getByRole("button",{name:"Ek seçenekler"}));
+    fireEvent.click(screen.getByRole("button",{name:"Referans ekle"}));
+    fireEvent.click(screen.getByRole("button",{name:/Kütüphaneden seç/}));
+    expect(onOpenLibrary).toHaveBeenCalledOnce();
+    const file=new File(["synthetic image"],"synthetic-reference.png",{type:"image/png"});
+    fireEvent.change(screen.getByLabelText("Referans fotoğrafı seç"),{target:{files:[file]}});
+    expect(await screen.findByAltText("1. referans önizlemesi")).toBeInTheDocument();
+  });
+
   it("Prompt Stüdyosu hızlı üretim çağrısını seçili üretim ayarlarıyla kuyruğa alır",async()=>{
     const api=fakeApi({get:vi.fn().mockResolvedValue({durum:"calisiyor",ilerleme:{oran:0}})});
     let quickGenerate:((prompt:string,negative:string,files:File[])=>void)|null=null;
     render(<ProductionWorkspace api={api} embedded registerQuickGenerate={handler=>{if(handler)quickGenerate=handler;}}/>);
-    await screen.findByRole("heading",{name:"Üretim alanı"});
+    await screen.findByRole("button",{name:"Geçmiş"});
     await waitFor(()=>expect(quickGenerate).toBeTypeOf("function"));
     act(()=>quickGenerate?.("Quick prompt","blur",[]));
     await waitFor(()=>expect(api.post).toHaveBeenCalledWith("/api/kuyruk",expect.objectContaining({
@@ -91,7 +158,7 @@ describe("React üretim alanı",()=>{
       }),
     });
     await ready(api);
-    fireEvent.click(screen.getByRole("tab",{name:/Video/}));
+    fireEvent.click(within(screen.getByRole("group",{name:"Üretim türü"})).getByRole("button",{name:"Video"}));
     fireEvent.change(screen.getByLabelText("İsteğini yaz"),{target:{value:"A short synthetic clip"}});
     fireEvent.click(screen.getByRole("button",{name:"Üret"}));
     await waitFor(()=>expect(document.querySelector("video")).toHaveAttribute("poster","/gecmis/test-video_poster.jpg"));

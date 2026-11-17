@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowRight, LockKeyhole, ShieldCheck, UserRound } from "lucide-react";
 import { InstallerWorkspace } from "../features/installer/InstallerWorkspace";
 import { ChatWorkspace } from "../features/chat/ChatWorkspace";
 import { GalleryWorkspace, type GalleryReference, type GalleryTab } from "../features/gallery/GalleryWorkspace";
 import { PromptStudio, type PromptResult } from "../features/prompts/PromptStudio";
+import { PromptLibrary } from "../features/prompts/PromptLibrary";
 import { MonitorWorkspace } from "../features/system/MonitorWorkspace";
 import { QueueWorkspace } from "../features/system/QueueWorkspace";
 import { ProductionWorkspace } from "../features/production/ProductionWorkspace";
+import { PasswordInput } from "./PasswordInput";
+import { CinematicTheme } from "./CinematicTheme";
 import { AdminWorkspace, SettingsWorkspace } from "../features/settings/SettingsWorkspace";
 import { productionApi, type JsonRecord, type ProductionApi, getWebUiPort, type WebUiPort } from "../lib/api/client";
 import { WorkspaceShell, type WorkspaceSection } from "./WorkspaceShell";
@@ -35,6 +39,7 @@ function MainWorkspace({ api }: { api: ProductionApi }) {
   const [studioInput, setStudioInput] = useState("");
   const [studioNegative, setStudioNegative] = useState("");
   const [studioEditMode, setStudioEditMode] = useState(false);
+  const [studioEditContext, setStudioEditContext] = useState("");
   const [studioPreset, setStudioPreset] = useState<JsonRecord>({});
   const [productionPreset, setProductionPreset] = useState<JsonRecord>({});
   const [studioSession, setStudioSession] = useState(0);
@@ -148,6 +153,7 @@ function MainWorkspace({ api }: { api: ProductionApi }) {
     const negative = String(result.negative || "");
     setStudioInput(prompt);
     setStudioNegative(negative);
+    setStudioEditContext("");
     quickGenerateRef.current?.(prompt, negative, files);
     navigate("production");
   };
@@ -156,6 +162,7 @@ function MainWorkspace({ api }: { api: ProductionApi }) {
     setStudioInput(prompt);
     setStudioNegative(negative);
     setStudioEditMode(editMode);
+    if (!editMode) setStudioEditContext("");
     setStudioPreset(presetDefaults);
     setStudioSession((value) => value + 1);
     navigate("studio");
@@ -163,37 +170,47 @@ function MainWorkspace({ api }: { api: ProductionApi }) {
 
   if (phase !== "ready" || !user) return <AuthScreen phase={phase} error={error} vaultMissing={vaultMissing} vaultRecover={vaultRecover} onSubmit={submitAuth} onRetry={() => void refreshSession()}/>;
 
-  return <WorkspaceShell active={section} onNavigate={navigate} userName={user.name} isAdmin={user.role === "admin"} onLock={() => void lock()}>
-    {visited.has("production") && <div hidden={section !== "production"}><ProductionWorkspace api={api} embedded initialPrompt={studioInput} initialNegative={studioNegative} initialPreset={productionPreset} referenceFile={referenceFile} onOpenPromptStudio={openPromptStudio} registerQuickGenerate={registerQuickGenerate}/></div>}
-    {visited.has("studio") && <div hidden={section !== "studio"}><PromptStudio key={`studio-${studioSession}`} api={api} initialPrompt={studioInput} initialNegative={studioNegative} editMode={studioEditMode} presetDefaults={studioPreset} onApply={applyPrompt} onQuickGenerate={quickGeneratePrompt}/></div>}
-    {visited.has("chat") && <div hidden={section !== "chat"}><ChatWorkspace api={api} onPromptFromChat={(prompt) => { setStudioInput(prompt); setStudioNegative(""); setStudioEditMode(false); setStudioPreset(productionPreset); setStudioSession((value) => value + 1); navigate("studio"); }}/></div>}
+  return <><CinematicTheme api={api}/><WorkspaceShell active={section} onNavigate={navigate} userName={user.name} isAdmin={user.role === "admin"} onLock={() => void lock()}>
+    {visited.has("production") && <div hidden={section !== "production"}><ProductionWorkspace api={api} embedded initialPrompt={studioInput} initialNegative={studioNegative} initialPreset={productionPreset} referenceFile={referenceFile} onOpenPromptStudio={openPromptStudio} onOpenLibrary={() => navigate("library")} registerQuickGenerate={registerQuickGenerate}/></div>}
+    {visited.has("studio") && <div hidden={section !== "studio"}><PromptStudio key={`studio-${studioSession}`} api={api} initialPrompt={studioInput} initialNegative={studioNegative} editMode={studioEditMode} editContext={studioEditContext} onEditContextChange={setStudioEditContext} presetDefaults={studioPreset} onApply={applyPrompt} onQuickGenerate={quickGeneratePrompt}/></div>}
+    {visited.has("chat") && <div hidden={section !== "chat"}><ChatWorkspace api={api} onPromptFromChat={(prompt) => { setStudioInput(prompt); setStudioNegative(""); setStudioEditMode(false); setStudioEditContext(""); setStudioPreset(productionPreset); setStudioSession((value) => value + 1); navigate("studio"); }}/></div>}
     {visited.has("library") && <div hidden={section !== "library"}><GalleryWorkspace api={api} initialTab={"library" satisfies GalleryTab} onUseReference={useReference}/></div>}
     {visited.has("archive") && <div hidden={section !== "archive"}><GalleryWorkspace api={api} initialTab={"archive" satisfies GalleryTab} onUseReference={useReference}/></div>}
-    {visited.has("prompts") && <div hidden={section !== "prompts"}><PromptStudio key="prompt-history" api={api} onApply={applyPrompt}/></div>}
+    {visited.has("prompts") && <div hidden={section !== "prompts"}><PromptLibrary api={api}/></div>}
     {visited.has("queue") && <div hidden={section !== "queue"}><QueueWorkspace api={api}/></div>}
     {visited.has("monitor") && <div hidden={section !== "monitor"}><MonitorWorkspace api={api} isAdmin={user.role === "admin"}/></div>}
     {visited.has("settings") && <div hidden={section !== "settings"}><SettingsWorkspace api={api} userName={user.name}/></div>}
     {section === "admin" && user.role === "admin" && <AdminWorkspace api={api} />}
     {error && <div className="workspace-global-error" role="alert">{error}<button onClick={() => setError("")} aria-label="Uyarıyı kapat">×</button></div>}
-  </WorkspaceShell>;
+  </WorkspaceShell></>;
 }
 
 function AuthScreen({ phase, error, vaultMissing, vaultRecover, onSubmit, onRetry }: {
   phase: SessionPhase; error: string; vaultMissing: boolean; vaultRecover: boolean;
   onSubmit: (event: React.FormEvent<HTMLFormElement>) => void; onRetry: () => void;
 }) {
-  if (phase === "checking") return <main className="auth-page"><section className="auth-card" role="status"><span className="spinner" aria-hidden="true"/><h1>WebUI kontrol ediliyor</h1><p className="auth-copy">Hesap ve şifreli kasa durumu alınıyor.</p></section></main>;
-  if (phase === "error") return <main className="auth-page"><section className="auth-card"><span className="auth-mark">M</span><p className="eyebrow">MOODY STUDIO</p><h1>Bağlantı kurulamadı</h1><p className="auth-copy">{error || "WebUI hazırlık yanıtı vermedi."}</p><button className="primary-button" onClick={onRetry}>Yeniden dene</button></section></main>;
+  if (phase === "checking") return <main className="auth-page"><section className="auth-card auth-card--state" role="status"><span className="spinner" aria-hidden="true"/><h1>Çalışma alanı hazırlanıyor</h1><p className="auth-copy">Hesap ve şifreli kasa durumu kontrol ediliyor.</p></section></main>;
+  if (phase === "error") return <main className="auth-page"><section className="auth-card auth-card--state"><AuthBrand/><p className="eyebrow">BAĞLANTI</p><h1>Sunucuya ulaşılamadı</h1><p className="auth-copy">{error || "WebUI yanıt vermedi. Bağlantıyı yenileyip tekrar deneyebilirsin."}</p><button className="primary-button" onClick={onRetry}>Yeniden dene <ArrowRight size={16}/></button></section></main>;
   const setup = phase === "setup", login = phase === "login", vault = phase === "vault";
-  const title = setup ? "İlk hesabını oluştur" : login ? "Tekrar hoş geldin" : vaultRecover ? "Kasayı kurtar" : vaultMissing ? "Kasa oluştur" : "Kasayı aç";
-  const copy = setup ? "Kullanıcı adını ve giriş parolanı belirle. Ardından ayrı kasa parolanı oluştur." : login ? "WebUI hesabınla giriş yap." : vaultRecover ? "Tamamlanmamış kasa kurtarma işlemini sürdür." : vaultMissing ? "Şifreli dosyaların için yeni bir kasa parolası belirle." : "Şifreli çalışma alanına erişmek için kasa parolanı gir.";
+  const title = setup ? "İlk hesabını oluştur" : login ? "Tekrar hoş geldin" : vaultRecover ? "Kasayı kurtar" : vaultMissing ? "Kasayı güvene al" : "Kasayı aç";
+  const copy = setup ? "Kendi hesabını kur. Giriş parolan ve kasa parolan ayrı tutulur." : login ? "Çalışma alanına dönmek için hesabınla giriş yap." : vaultRecover ? "Yarım kalan kasa kurtarma işlemini sürdür." : vaultMissing ? "Şifreli çalışma alanın için yeni bir kasa parolası belirle." : "Dosyalarına erişmek için kasa parolanı gir.";
+  const step = setup ? 1 : vault && vaultMissing ? 2 : 0;
+  const submitText = setup ? "Hesabı oluştur" : vaultRecover ? "Kurtarmayı sürdür" : vaultMissing ? "Kasayı oluştur" : vault ? "Kasayı aç" : "Giriş yap";
   return <main className="auth-page"><form className="auth-card" onSubmit={(event) => void onSubmit(event)}>
-    <span className="auth-mark">M</span><p className="eyebrow">MOODY STUDIO</p><h1>{title}</h1><p className="auth-copy">{copy}</p>
-    {(setup || login) && <label>Kullanıcı adı<input name="username" autoComplete="username" required autoFocus/></label>}
-    <label>{vault ? vaultMissing ? "Yeni kasa parolası" : "Kasa parolası" : "Giriş parolası"}<input name="password" type="password" autoComplete={login || (vault && !vaultMissing) ? "current-password" : "new-password"} required autoFocus={!setup && !login}/></label>
-    {(setup || (vault && vaultMissing)) && <label>{vault ? "Kasa parolasını doğrula" : "Giriş parolasını doğrula"}<input name="password-repeat" type="password" autoComplete="new-password" required/></label>}
-    {vault && vaultMissing && <label className="auth-check"><input type="checkbox" name="risk" required/> Kasa parolamı kaybetmemem gerektiğini anladım.</label>}
+    <AuthBrand/>
+    {step > 0 ? <div className="auth-steps" aria-label={`Kurulum adımı ${step} / 2`}><span className={step >= 1 ? "is-complete" : ""}/><span className={step >= 2 ? "is-complete" : ""}/><small>{step === 1 ? "1 / 2 · Hesap bilgileri" : "2 / 2 · Kasa güvenliği"}</small></div> : <p className="auth-phase">{login ? "HESABINA GİRİŞ" : vaultRecover ? "KASA KURTARMA" : "ŞİFRELİ ÇALIŞMA ALANI"}</p>}
+    <h1>{title}</h1><p className="auth-copy">{copy}</p>
+    {(setup || login) && <label className="auth-field"><span>Kullanıcı adı</span><span className="auth-control"><UserRound size={17} aria-hidden="true"/><input name="username" autoComplete="username" required autoFocus/></span></label>}
+    <label className="auth-field"><span>{vault ? vaultMissing ? "Yeni kasa parolası" : "Kasa parolası" : "Giriş parolası"}</span><PasswordInput name="password" autoComplete={login || (vault && !vaultMissing) ? "current-password" : "new-password"} required minLength={vault && vaultMissing || setup ? 8 : undefined} autoFocus={!setup && !login}/></label>
+    {(setup || (vault && vaultMissing)) && <label className="auth-field"><span>{vault ? "Kasa parolasını doğrula" : "Giriş parolasını doğrula"}</span><PasswordInput name="password-repeat" autoComplete="new-password" required minLength={8}/></label>}
+    {(setup || (vault && vaultMissing)) && <p className="auth-field-hint">En az 8 karakter kullan. Kasa parolanı unutursan şifreli dosyalara erişemezsin.</p>}
+    {vault && vaultMissing && <label className="auth-check"><input type="checkbox" name="risk" required/><span>Kasa parolamı kaybetmemem gerektiğini anladım.</span></label>}
     {error && <p className="form-error" role="alert">{error}</p>}
-    <button className="primary-button">Devam et</button>
+    <button className="primary-button" type="submit">{submitText}<ArrowRight size={16}/></button>
+    <div className="auth-secure-note"><ShieldCheck size={14} aria-hidden="true"/><span>Hesap bilgilerin bu çalışma alanına özel saklanır.</span></div>
   </form></main>;
+}
+
+function AuthBrand() {
+  return <div className="auth-brand"><span className="auth-mark">M</span><span><b>Moody Studio</b><small>ÖZEL ÇALIŞMA ALANI</small></span><LockKeyhole className="auth-brand__lock" size={17} aria-hidden="true"/></div>;
 }

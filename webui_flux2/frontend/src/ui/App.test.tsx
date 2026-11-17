@@ -31,10 +31,13 @@ describe("React çalışma alanı yönlendirmesi", () => {
   it("açık kasayla ana çalışma alanını ve gezinmeyi yükler", async () => {
     const api = makeApi();
     render(<App api={api} port={8189}/>);
-    expect(await screen.findByRole("navigation", { name: "Çalışma alanı" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Üretim alanı" })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Uygulama menüsünü aç" }));
+    expect(await screen.findByRole("dialog", { name: "Ana gezinme" })).toBeVisible();
+    expect(screen.getByRole("region", { name: "Üretim sonucu" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "İş kuyruğu" }));
     expect(await screen.findByRole("heading", { name: "İş kuyruğu" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Uygulama menüsünü aç" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("navigation", { name: "Mobil gezinme" })).not.toBeInTheDocument();
     expect(api.get).toHaveBeenCalledWith("/api/isler", expect.any(AbortSignal));
   });
 

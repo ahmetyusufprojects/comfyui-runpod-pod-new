@@ -43,5 +43,24 @@ describe("React ayarları", () => {
       llm_sistem: "", llm_sohbet_sistem: "",
       llm_mod: { fikir: "", gorsel: "", birlestir: "", ceviri: "", sohbet: "" },
     })));
+    const payload = vi.mocked(api.post).mock.calls.at(-1)?.[1] as Record<string, unknown>;
+    expect(payload).not.toHaveProperty("llm_prompt_destek_uzunluk");
+    expect(screen.queryByLabelText("Yanıt uzunluğu")).not.toBeInTheDocument();
+  });
+
+  it("albümleme, otomatik sonuç açma ve renk modunu mevcut ui ayar sözleşmesiyle kaydeder", async () => {
+    const api = fakeApi({
+      settings: vi.fn().mockResolvedValue({ ayarlar: { ui: { history_albums: false, auto_open_result: true, cinematic_mode: "off", log_source: "llama" } } }),
+      post: vi.fn().mockImplementation(async (_path: string, payload: Record<string, unknown>) => ({ ayarlar: { ui: payload.ui } })),
+    });
+    render(<SettingsWorkspace api={api} userName="synthetic-user"/>);
+    fireEvent.click(await screen.findByLabelText(/Üretim geçmişini albümle/));
+    fireEvent.click(screen.getByLabelText("Üretim bitince sonucu otomatik aç"));
+    fireEvent.change(screen.getByLabelText("Fotoğraflardaki renk görünümü"), { target: { value: "vivid" } });
+    fireEvent.click(screen.getByRole("button", { name: "Görünüm tercihlerini kaydet" }));
+
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith("/api/ayarlar", {
+      ui: { history_albums: true, auto_open_result: false, cinematic_mode: "vivid" },
+    }));
   });
 });

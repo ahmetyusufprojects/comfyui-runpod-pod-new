@@ -1,3 +1,4 @@
+import { WorkspaceHeader } from "../../ui/WorkspaceShell";
 import { useCallback, useEffect, useState } from "react";
 import { Activity, CircleAlert, Cpu, HardDrive, LoaderCircle, RefreshCw, Zap } from "lucide-react";
 import type { JsonRecord } from "../../lib/api/client";
@@ -35,9 +36,8 @@ export function MonitorWorkspace({ api, isAdmin }: { api: Api; isAdmin: boolean 
   const ram = snapshot?.ram;
   const llm = snapshot?.llm;
   const ramPct = Number(ram?.yuzde);
-  return <section className="feature-page monitor-workspace" aria-labelledby="monitor-title">
-    <header className="feature-heading"><div><p className="eyebrow">CANLI DURUM</p><h1 id="monitor-title">Sistem izleme</h1><p>RAM, VRAM, ComfyUI ve LLM durumunu anlık takip et.</p></div>
-      <button className="button" type="button" onClick={() => { void refresh(); void loadLogs(); }} disabled={loading}><RefreshCw size={15}/> Yenile</button></header>
+  return <section className="feature-page monitor-workspace" aria-label="Sistem durumu">
+    <WorkspaceHeader section="monitor"><h1 className="workspace-header-label">Sistem durumu</h1><button type="button" onClick={() => { void refresh(); void loadLogs(); }} disabled={loading} aria-label="Yenile" title="Yenile"><RefreshCw size={15}/></button></WorkspaceHeader>
     {error && <div className="feature-alert" role="alert"><CircleAlert size={16}/>{error}</div>}
     {loading && !snapshot ? <div className="feature-state"><LoaderCircle className="spin"/> Sistem bilgileri yükleniyor…</div> : <>
       <div className="monitor-grid">

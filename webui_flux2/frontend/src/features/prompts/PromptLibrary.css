@@ -1,0 +1,40 @@
+.prompt-library-page { width:min(100%,1440px); margin:0 auto; padding:28px clamp(14px,3vw,34px) 42px; color:#eef1f7; }
+.prompt-library-page__header { display:flex; align-items:flex-end; justify-content:space-between; gap:16px; margin-bottom:20px; }
+.prompt-library-page__header h1 { margin:0 0 5px; font-size:26px; letter-spacing:-.035em; }
+.prompt-library-page__header p:not(.eyebrow) { margin:0; color:#929bad; font-size:12px; }
+.prompt-library-page__header .eyebrow,.prompt-library-detail .eyebrow { margin:0 0 5px; color:#929bad; font-size:9px; letter-spacing:.12em; }
+.prompt-library-page__refresh,.prompt-library-detail__favorite { min-height:34px; display:inline-flex; align-items:center; justify-content:center; gap:7px; padding:0 11px; color:#dce2ed; background:#191f2b; border:1px solid #343d4d; border-radius:8px; cursor:pointer; font-size:11px; }
+.prompt-library-page button:focus-visible,.prompt-library-page a:focus-visible { outline:2px solid #aab8ff; outline-offset:2px; }
+.prompt-library-page button:disabled { opacity:.55; cursor:wait; }
+.prompt-library-page__error { padding:10px 12px; color:#ffb0b7; background:#2a181d; border:1px solid #52313a; border-radius:8px; font-size:11px; }
+.prompt-library-page__state,.prompt-library-page__empty { min-height:140px; display:flex; align-items:center; justify-content:center; gap:9px; flex-direction:column; padding:20px; color:#aab3c2; text-align:center; background:#11151d; border:1px solid #252d3a; border-radius:11px; font-size:12px; }
+.prompt-library-page__empty b { color:#e1e6ef; font-size:14px; }
+.prompt-library-page__empty span { color:#8993a5; }
+.prompt-library-page__layout { display:grid; grid-template-columns:minmax(280px, .85fr) minmax(0, 1.6fr); gap:14px; align-items:start; }
+.prompt-library-page__list,.prompt-library-detail { min-width:0; background:#11151d; border:1px solid #252d3a; border-radius:11px; overflow:hidden; }
+.prompt-library-page__list { max-height:calc(100dvh - 150px); overflow-y:auto; }
+.prompt-library-row { width:100%; min-width:0; display:flex; align-items:center; gap:10px; padding:13px 14px; color:#e4e8ef; background:transparent; border:0; border-bottom:1px solid #242b37; text-align:left; cursor:pointer; }
+.prompt-library-row:last-child { border-bottom:0; }
+.prompt-library-row:hover { background:#171d28; }
+.prompt-library-row.is-selected { background:#1b2232; box-shadow:inset 3px 0 #aab8ff; }
+.prompt-library-row__text { min-width:0; flex:1; display:grid; gap:5px; }
+.prompt-library-row__text b,.prompt-library-row__text span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.prompt-library-row__text b { font-size:12px; }
+.prompt-library-row__text span { color:#a5afbf; font-size:10px; }
+.prompt-library-row__text small { color:#778397; font-size:9px; }
+.prompt-library-row__star { color:#808a9d; }
+.prompt-library-row__star.is-active,.prompt-library-detail__favorite { color:#f1c86c; }
+.prompt-library-detail { padding:18px; }
+.prompt-library-detail__heading { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
+.prompt-library-detail__heading h2 { margin:0; font-size:17px; }
+.prompt-library-detail__prompt { margin:17px 0 0; padding:13px; color:#d1d7e2; background:#0d1118; border:1px solid #252d3a; border-radius:8px; font-size:12px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
+.prompt-library-detail__negative { display:grid; gap:5px; color:#aab3c2; font-size:11px; }
+.prompt-library-detail__stats { display:flex; flex-wrap:wrap; gap:18px; margin:15px 0 19px; color:#8993a5; font-size:10px; }
+.prompt-library-detail__stats b { color:#dfe5ef; font-size:14px; }
+.prompt-library-detail h3 { margin:0 0 10px; font-size:12px; }
+.prompt-library-media { display:grid; grid-template-columns:repeat(auto-fill,minmax(130px,1fr)); gap:9px; }
+.prompt-library-media__item { min-width:0; overflow:hidden; display:grid; gap:7px; padding:7px; color:#9ca7b8; background:#0d1118; border:1px solid #252d3a; border-radius:8px; text-decoration:none; font-size:9px; }
+.prompt-library-media__item img { width:100%; height:116px; object-fit:cover; border-radius:5px; background:#171d27; }
+.is-spinning { animation:prompt-library-spin .9s linear infinite; }
+@keyframes prompt-library-spin { to { transform:rotate(360deg); } }
+@media (max-width:760px) { .prompt-library-page__layout { grid-template-columns:minmax(0,1fr); } .prompt-library-page__list { max-height:38dvh; } .prompt-library-detail { padding:14px; } .prompt-library-detail__heading { align-items:center; } }
