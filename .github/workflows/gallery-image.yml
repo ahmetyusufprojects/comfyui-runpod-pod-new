@@ -171,6 +171,7 @@ jobs:
               'ghcr.io/ahmetyusufprojects/comfyui-runpod-pod:beta'
           assert launcher['current_image']('stable') == \
               'ghcr.io/ahmetyusufprojects/comfyui-runpod-pod:stable'
+          assert launcher['MIN_CUDA_VERSION'] == '12.4'
           publish = Path('.github/workflows/gallery-image.yml').read_text()
           assert 'current_image="${repository}:latest"' in publish
           assert 'beta_image="${repository}:beta"' in publish

@@ -9,6 +9,12 @@ class DownloadCancelled(RuntimeError):
     pass
 
 
+def _torch_cuda_wheel(driver_version):
+    """Pick a PyTorch CUDA 12 wheel for 12.4 hosts, CUDA 13 only on R580+."""
+    branch = int(str(driver_version).split(".")[0])
+    return "cu130" if branch >= 580 else "cu126"
+
+
 def start(group):
     if not isinstance(group, str) or group not in _ctx.CATALOG:
         raise ValueError("Bilinmeyen model grubu.")
@@ -472,9 +478,12 @@ def _install_comfy(cancel):
         driver = _ctx.subprocess.check_output(
             ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
             text=True, timeout=10).splitlines()[0].strip()
-        cuda_wheel = "cu130" if int(driver.split(".")[0]) >= 580 else "cu128"
+        # PyTorch 2.11 has no cu124 wheels. cu126 stays in CUDA 12.x and can
+        # run on 12.4-capable drivers via NVIDIA minor-version compatibility;
+        # ComfyUI disables its CUDA comfy-kitchen backend below cu130.
+        cuda_wheel = _torch_cuda_wheel(driver)
     except (OSError, ValueError, IndexError, _ctx.subprocess.SubprocessError):
-        cuda_wheel = "cu128"
+        cuda_wheel = "cu126"
     with (_ctx.ROOT / "setup.log").open("a", encoding="utf-8") as log:
         log.write(f"[comfy] PyTorch sürümü: {cuda_wheel}\n")
     _ctx._command(pip + ["--index-url", f"https://download.pytorch.org/whl/{cuda_wheel}",

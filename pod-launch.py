@@ -20,6 +20,7 @@ NAME = "gallery-webui"
 DATA_PATH = "/opt/runtime/user-data"
 TEMPLATE_ID = "0ax45qxl0n"
 TEMPLATE_IDS = {"stable": "y5zxwbeo57", "beta": TEMPLATE_ID}
+MIN_CUDA_VERSION = "12.4"
 
 
 def request(url, method="GET", data=None, key=None):
@@ -138,7 +139,7 @@ def main():
         body = {
             "name": NAME, "templateId": TEMPLATE_IDS[options.channel], "image": image,
             "cloud": "SECURE", "disk": 200,
-            "gpu": {"id": gpu_id, "count": 1, "minCudaVersion": "12.8"},
+            "gpu": {"id": gpu_id, "count": 1, "minCudaVersion": MIN_CUDA_VERSION},
             "ports": ["8189/http", "8192/http"], "env": env,
             "mounts": {"global": [{"volumeId": FLEX, "path": "/workspace"}]},
         }

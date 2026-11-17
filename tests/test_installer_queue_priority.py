@@ -46,3 +46,11 @@ def test_move_next_requires_queued_job(monkeypatch):
         assert "bekleyen" in str(error)
     else:
         raise AssertionError("nonqueued job must not be moved")
+
+
+def test_cuda_wheel_supports_12_4_driver_branch(monkeypatch):
+    installer, _ = _installer(monkeypatch)
+
+    assert installer._torch_cuda_wheel("550.127.05") == "cu126"
+    assert installer._torch_cuda_wheel("570.124.06") == "cu126"
+    assert installer._torch_cuda_wheel("580.82.07") == "cu130"
