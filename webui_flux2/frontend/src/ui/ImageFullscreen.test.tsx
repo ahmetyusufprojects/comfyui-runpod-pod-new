@@ -3,16 +3,18 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { ImageFullscreen } from "./ImageFullscreen";
 
 describe("görsel gezinme bölgeleri", () => {
-  it("kenarlarda gezinir, ortada kapatır", () => {
+  it("dikey görselin kendi kenarlarında gezinir, ortasında kapatır", () => {
     const onClose = vi.fn(); const onStep = vi.fn();
     render(<ImageFullscreen src="/ornek.png" onClose={onClose} onStep={onStep}/>);
     const dialog = screen.getByRole("dialog");
-    vi.spyOn(dialog, "getBoundingClientRect").mockReturnValue({ left: 0, width: 300 } as DOMRect);
-    fireEvent.click(dialog, { clientX: 30 });
-    fireEvent.click(dialog, { clientX: 270 });
+    const img = screen.getByAltText("Tam ekran görsel") as HTMLImageElement;
+    Object.defineProperties(img, {naturalWidth:{value:400},naturalHeight:{value:800}});
+    vi.spyOn(img, "getBoundingClientRect").mockReturnValue({left:0,width:1200,height:800} as DOMRect);
+    fireEvent.click(dialog, { clientX: 425 });
+    fireEvent.click(dialog, { clientX: 775 });
     expect(onStep.mock.calls).toEqual([[-1], [1]]);
     expect(onClose).not.toHaveBeenCalled();
-    fireEvent.click(dialog, { clientX: 150 });
+    fireEvent.click(dialog, { clientX: 600 });
     expect(onClose).toHaveBeenCalledOnce();
   });
 });

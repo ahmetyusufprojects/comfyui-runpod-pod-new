@@ -284,3 +284,4 @@ h1 { margin-bottom: 7px; font-size: clamp(24px, 3vw, 31px); line-height: 1.15; l
 .chat-composer-wrap--editing .chat-composer { flex:1; min-height:0; align-items:stretch; }
 .chat-composer-wrap--editing .chat-composer textarea { flex:1; min-height:0; max-height:none; height:100%; }
 .chat-composer-wrap--editing .chat-compact-send { align-self:flex-end; }
+.workspace-shell .chat-main { max-width:none; }
