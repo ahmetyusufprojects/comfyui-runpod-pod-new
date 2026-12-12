@@ -1071,3 +1071,455 @@ def test_colab_launch_backup_env_and_existing_flex_notice(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "mevcut şifreli Flex yedekleri bulundu" in out
 
+
+def test_ensure_system_packages_installs_zstd_when_missing(monkeypatch):
+    from colab import launch
+
+    commands: list[list[str]] = []
+
+    def fake_which(name: str):
+        return None if name == "zstd" else "/usr/bin/" + name
+
+    def fake_run(cmd, env=None, cwd=None, text=True, capture_output=True):
+        commands.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(launch.shutil, "which", fake_which)
+    monkeypatch.setattr(launch.subprocess, "run", fake_run)
+
+    launch.ensure_system_packages()
+    assert "zstd" in commands[1]
+
+
+def test_system_cache_webui_venv_save_restore_and_ensure_venv(monkeypatch, tmp_path):
+    from colab import launch
+    from pod_setup_modules import system_cache
+
+    cache_dir = tmp_path / "drive" / "MoodyWebUI" / "system-cache"
+    venv_dir = tmp_path / "opt" / "webui-venv"
+    (venv_dir / "bin").mkdir(parents=True)
+    (venv_dir / "lib").mkdir(parents=True)
+    (venv_dir / "bin" / "python").write_text("#!/bin/sh\necho py\n", encoding="utf-8")
+    (venv_dir / "bin" / "python").chmod(0o755)
+    (venv_dir / "bin" / "uv").write_text("#!/bin/sh\necho uv\n", encoding="utf-8")
+    (venv_dir / "bin" / "uv").chmod(0o755)
+    (venv_dir / "lib" / "marker.py").write_text("OK = True\n", encoding="utf-8")
+    expected_stamp = " ".join(launch.PINNED_VENV_PACKAGES)
+    (venv_dir / ".webui-packages-stamp").write_text(expected_stamp + "\n", encoding="utf-8")
+
+    archive = system_cache.save_webui_venv(
+        cache_dir,
+        venv_dir=venv_dir,
+        packages=launch.PINNED_VENV_PACKAGES,
+        python_version=launch.VENV_PYTHON_VERSION,
+    )
+    assert archive.is_file()
+    assert not any(p.name.endswith(".tmp") for p in cache_dir.iterdir())
+
+    # Delete local venv and restore via launch.ensure_venv without running uv.
+    shutil.rmtree(venv_dir)
+    monkeypatch.setattr(launch, "VENV_DIR", venv_dir)
+    monkeypatch.setattr(
+        launch,
+        "_ensure_uv_bootstrap",
+        lambda: (_ for _ in ()).throw(AssertionError("should restore from Drive cache instead of building")),
+    )
+    py_bin, uv_bin = launch.ensure_venv(system_cache_dir=cache_dir)
+    assert py_bin == venv_dir / "bin" / "python"
+    assert uv_bin == venv_dir / "bin" / "uv"
+    assert (venv_dir / "lib" / "marker.py").read_text(encoding="utf-8") == "OK = True\n"
+
+    # Stamp mismatch must reject stale cache.
+    shutil.rmtree(venv_dir)
+    assert (
+        system_cache.restore_webui_venv(
+            cache_dir,
+            venv_dir=venv_dir,
+            packages=("Pillow==0.0.1",),
+            python_version=launch.VENV_PYTHON_VERSION,
+            expected_packages_stamp="Pillow==0.0.1",
+        )
+        is False
+    )
+
+
+def test_system_cache_comfy_runtime_excludes_models_and_preserves_symlink(tmp_path):
+    from colab import launch
+    from pod_setup_modules import system_cache
+
+    drive_mount = tmp_path / "drive" / "MyDrive" / "MoodyWebUI"
+    drive_models = drive_mount / "models"
+    (drive_models / "diffusion_models").mkdir(parents=True)
+    heavy = drive_models / "diffusion_models" / "heavy.safetensors"
+    heavy.write_bytes(b"huge-weights-stay-on-drive")
+
+    runtime_root = tmp_path / "runtime"
+    comfy_root = runtime_root / "ComfyUI"
+    (comfy_root / "custom_nodes" / "seedvr2_videoupscaler").mkdir(parents=True)
+    (comfy_root / ".pod-ready").write_text("ref-123", encoding="utf-8")
+    (comfy_root / "main.py").write_text("print('comfy')\n", encoding="utf-8")
+    (comfy_root / "custom_nodes" / "seedvr2_videoupscaler" / "node.py").write_text("NODE = 1\n", encoding="utf-8")
+    (comfy_root / "models").symlink_to(drive_models)
+
+    (runtime_root / "comfy-venv" / "bin").mkdir(parents=True)
+    (runtime_root / "comfy-venv" / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+    (runtime_root / "comfy-venv" / "lib_marker.txt").write_text("torch-2.11\n", encoding="utf-8")
+
+    cache_dir = drive_mount / "system-cache"
+    archive = system_cache.save_comfy_runtime(
+        cache_dir,
+        comfy_root=comfy_root,
+        runtime_root=runtime_root,
+        comfy_ref="ref-123",
+    )
+    assert archive.is_file()
+
+    # Verify models/ weights are excluded from the archive.
+    list_cmd = ["tar", "--zstd", "-tf", str(archive)] if archive.name.endswith(".zst") else ["tar", "-ztf", str(archive)]
+    entries = subprocess.check_output(list_cmd, text=True).splitlines()
+    assert any("ComfyUI/main.py" in line for line in entries)
+    assert any("ComfyUI/custom_nodes/seedvr2_videoupscaler/node.py" in line for line in entries)
+    assert any("comfy-venv/lib_marker.txt" in line for line in entries)
+    assert not any("heavy.safetensors" in line for line in entries)
+    assert not any(line.rstrip("/") in ("ComfyUI/models", "./ComfyUI/models") for line in entries)
+
+    # Wipe local ComfyUI + comfy-venv and restore from Drive cache.
+    shutil.rmtree(comfy_root)
+    shutil.rmtree(runtime_root / "comfy-venv")
+    restored = system_cache.restore_comfy_runtime(
+        cache_dir,
+        comfy_root=comfy_root,
+        runtime_root=runtime_root,
+        expected_ref="ref-123",
+    )
+    assert restored is True
+    launch.setup_models_symlink(comfy_root, drive_mount)
+    assert (comfy_root / ".pod-ready").read_text(encoding="utf-8") == "ref-123"
+    assert (comfy_root / "custom_nodes" / "seedvr2_videoupscaler" / "node.py").is_file()
+    assert (runtime_root / "comfy-venv" / "lib_marker.txt").read_text(encoding="utf-8") == "torch-2.11\n"
+    assert (comfy_root / "models").is_symlink()
+    assert (comfy_root / "models").resolve() == drive_models.resolve()
+    assert heavy.read_bytes() == b"huge-weights-stay-on-drive"
+
+
+def test_system_cache_llama_runtime_atomic_writes_and_installer_hook(monkeypatch, tmp_path, capsys):
+    from pod_setup_modules import system_cache
+
+    runtime_root = tmp_path / "runtime"
+    cache_dir = tmp_path / "drive" / "system-cache"
+    llama_dir = runtime_root / "llama"
+    (llama_dir / "build" / "bin").mkdir(parents=True)
+    (llama_dir / "cudart").mkdir(parents=True)
+    (llama_dir / ".pod-ready").write_text("b12128", encoding="ascii")
+    (llama_dir / "build" / "bin" / "llama-server").write_text("#!/bin/sh\necho llama\n", encoding="utf-8")
+    (llama_dir / "cudart" / "libcudart.so.12").write_bytes(b"cudart")
+    wrapper = runtime_root / "bin" / "llama-server"
+    wrapper.parent.mkdir(parents=True)
+    wrapper.write_text(f'#!/bin/sh\nexec "{llama_dir / "build" / "bin" / "llama-server"}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+
+    archive = system_cache.save_llama_runtime(
+        cache_dir,
+        runtime_root=runtime_root,
+        llama_server_path=wrapper,
+        llama_tag="b12128",
+    )
+    assert archive.is_file()
+    original_bytes = archive.read_bytes()
+
+    # Failed atomic write must preserve existing cache and leave no .tmp files.
+    def failing_tar(*_a, **_kw):
+        raise subprocess.CalledProcessError(1, ["tar"])
+
+    monkeypatch.setattr(system_cache.subprocess, "run", failing_tar)
+    try:
+        system_cache.save_llama_runtime(
+            cache_dir,
+            runtime_root=runtime_root,
+            llama_server_path=wrapper,
+            llama_tag="b12128",
+        )
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("Expected CalledProcessError")
+    assert archive.read_bytes() == original_bytes
+    assert not any(p.name.endswith(".tmp") for p in cache_dir.iterdir())
+
+    monkeypatch.undo()
+    shutil.rmtree(llama_dir)
+    wrapper.unlink()
+    assert (
+        system_cache.restore_llama_runtime(
+            cache_dir,
+            runtime_root=runtime_root,
+            llama_server_path=wrapper,
+            expected_tag="b12128",
+        )
+        is True
+    )
+    assert (llama_dir / ".pod-ready").read_text(encoding="ascii") == "b12128"
+    assert wrapper.is_file()
+    assert os.access(wrapper, os.X_OK)
+
+    # Verify installer._save_colab_comfy_cache respects COLAB_SYSTEM_CACHE_DIR gating.
+    comfy_root = runtime_root / "ComfyUI"
+    comfy_root.mkdir(parents=True)
+    (comfy_root / ".pod-ready").write_text("ref-xyz", encoding="utf-8")
+    (runtime_root / "comfy-venv" / "bin").mkdir(parents=True)
+    (runtime_root / "comfy-venv" / "bin" / "python").write_text("", encoding="utf-8")
+
+    ctx = SimpleNamespace(
+        ROOT=runtime_root,
+        COMFY=comfy_root,
+        COMFY_REF="ref-xyz",
+        LLAMA_TAG="b12128",
+        os=os,
+        Path=Path,
+        re=__import__("re"),
+        shutil=shutil,
+        subprocess=subprocess,
+        sys=sys,
+    )
+    monkeypatch.setitem(sys.modules, "pod_setup", ctx)
+    sys.modules.pop("pod_setup_modules.installer", None)
+    installer = importlib.import_module("pod_setup_modules.installer")
+
+    monkeypatch.delenv("COLAB_SYSTEM_CACHE_DIR", raising=False)
+    installer._save_colab_comfy_cache(force=True)
+    assert not (cache_dir / "comfy-runtime.tar.zst").exists()
+    assert not (cache_dir / "comfy-runtime.tar.gz").exists()
+
+    monkeypatch.setenv("COLAB_SYSTEM_CACHE_DIR", str(cache_dir))
+    installer._save_colab_comfy_cache(force=True)
+    assert system_cache.has_comfy_runtime(cache_dir, expected_ref="ref-xyz") is True
+    assert "[colab-cache] ComfyUI çalışma ortamı Google Drive'a kaydedildi" in capsys.readouterr().out
+
+
+def test_scan_drive_backups_and_resolve_drive_file(monkeypatch, tmp_path):
+    import volume_backups
+
+    mydrive = tmp_path / "drive" / "MyDrive"
+    mount = mydrive / "MoodyWebUI"
+    mount.mkdir(parents=True)
+    outside = tmp_path / "outside.wuis.gpg"
+    outside.write_bytes(b"secret-outside")
+
+    (mydrive / "root-backup.wuis.gpg").write_bytes(b"root-backup")
+    (mydrive / "Yedekler").mkdir()
+    (mydrive / "Yedekler" / "nested.wuis.gpg").write_bytes(b"nested-backup")
+    (mydrive / "personal.wui.gpg").write_bytes(b"single-user")
+    (mydrive / "notes.txt").write_text("not a backup", encoding="utf-8")
+
+    # Exceeds max_depth=4 (depth 5 subdir).
+    deep = mydrive / "a" / "b" / "c" / "d" / "e"
+    deep.mkdir(parents=True)
+    (deep / "too-deep.wuis.gpg").write_bytes(b"deep")
+
+    # Skipped MoodyWebUI subdirs and hidden .Trash.
+    for sub in ("models", ".cache", "system-cache", "backups", "flex"):
+        d = mount / sub
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{sub}.wuis.gpg").write_bytes(b"ignored")
+    trash = mydrive / ".Trash"
+    trash.mkdir()
+    (trash / "deleted.wuis.gpg").write_bytes(b"trash")
+
+    # Symlink escaping scan root must be skipped and rejected.
+    (mydrive / "escape-link.wuis.gpg").symlink_to(outside)
+
+    fake_pod = SimpleNamespace(validate_mount=lambda: mount.resolve())
+    monkeypatch.setitem(sys.modules, "pod_setup", fake_pod)
+    monkeypatch.setenv("POD_VOLUME_MOUNT", str(mount))
+    monkeypatch.setenv("POD_DRIVE_SCAN_ROOT", str(mydrive))
+    monkeypatch.setenv("POD_BACKUP_PREFIX", "backups")
+    monkeypatch.setenv("POD_FLEX_PREFIX", "flex")
+    monkeypatch.setenv("POD_VOLUME_LABEL", "Google Drive")
+
+    scan_status = volume_backups.drive_scan_status()
+    assert scan_status["enabled"] is True
+    assert "MyDrive" in str(scan_status["root_label"])
+
+    scanned = volume_backups.scan_drive_backups(max_depth=4, max_results=50)
+    rel_paths = {item["rel_path"] for item in scanned["files"]}
+    assert rel_paths == {"root-backup.wuis.gpg", "Yedekler/nested.wuis.gpg"}
+    assert [v["rel_path"] for v in scanned["vault_files"]] == ["personal.wui.gpg"]
+
+    assert volume_backups.resolve_drive_file("Yedekler/nested.wuis.gpg") == (mydrive / "Yedekler" / "nested.wuis.gpg").resolve()
+
+    for bad_path in (
+        "../outside.wuis.gpg",
+        "/etc/passwd",
+        str(outside),
+        "escape-link.wuis.gpg",
+        "personal.wui.gpg",
+        "notes.txt",
+        "",
+    ):
+        try:
+            volume_backups.resolve_drive_file(bad_path)
+        except volume_backups.VolumeBackupError:
+            pass
+        else:
+            raise AssertionError(f"Expected VolumeBackupError for {bad_path!r}")
+
+
+def test_drive_files_and_restore_drive_file_routes(monkeypatch, tmp_path):
+    import io
+    import shutil as _shutil
+    import tempfile
+    import urllib.parse
+    import volume_backups
+    from api.legacy_setup_routes import handle_setup_get, handle_setup_post
+
+    mydrive = tmp_path / "drive" / "MyDrive"
+    mount = mydrive / "MoodyWebUI"
+    mount.mkdir(parents=True)
+    data_root = tmp_path / "user-data"
+    data_root.mkdir(parents=True)
+
+    drive_backup = mydrive / "Arsiv" / "eski.wuis.gpg"
+    drive_backup.parent.mkdir(parents=True)
+    drive_backup.write_bytes(b"drive-encrypted-archive")
+
+    checkpoint_calls: list[str] = []
+    import_calls: list[dict] = []
+    progress_store: dict[str, dict] = {}
+
+    fake_pod = SimpleNamespace(
+        validate_mount=lambda: mount.resolve(),
+        is_ready=lambda: True,
+        _lock=threading.Lock(),
+        _active=None,
+        _queue=[],
+        _flex=object(),
+        _system_settings_path=data_root / "system-settings.json",
+        storage_status=lambda: {"storage_mode": "persistent", "storage_persistent": True},
+        checkpoint=lambda: checkpoint_calls.append("checkpoint"),
+        refresh_data_lock=lambda: None,
+        refresh_after_system_import=lambda: {"model_count": 3, "lora_count": 2, "queued_after_restore": 1},
+    )
+    monkeypatch.setitem(sys.modules, "pod_setup", fake_pod)
+    monkeypatch.setenv("POD_VOLUME_MOUNT", str(mount))
+    monkeypatch.setenv("POD_DRIVE_SCAN_ROOT", str(mydrive))
+    monkeypatch.setenv("POD_BACKUP_PREFIX", "backups")
+    monkeypatch.setenv("POD_VOLUME_LABEL", "Google Drive")
+
+    def fake_import(path, parola, d_root, s_path, ilerleme=None):
+        if parola != "drive-pass":
+            raise RuntimeError("Parola yanlış")
+        if ilerleme:
+            ilerleme({"durum": "sisteme_yerlestiriliyor"})
+        import_calls.append({"bytes": Path(path).read_bytes(), "data_root": d_root})
+        return {"kullanici_sayisi": 2}
+
+    runtime = SimpleNamespace(
+        os=os,
+        json=json,
+        shutil=_shutil,
+        tempfile=tempfile,
+        uuid=__import__("uuid"),
+        urllib=urllib,
+        DATA_ROOT=str(data_root),
+        volume_backups=volume_backups,
+        pod_setup=fake_pod,
+        kasa=SimpleNamespace(
+            KasaHatasi=RuntimeError,
+            hepsini_kapat=lambda: {"user": True},
+            sistem_yedegi_ice_aktar=fake_import,
+        ),
+        _backup_progress_set=lambda tok, **kw: progress_store.setdefault(tok, {}).update(kw),
+        _backup_upload_path=lambda tok: str(tmp_path / f"up-{tok}") if tok else None,
+        _r2_progress_callback=lambda tok, stg, tot: (lambda _amt: None),
+        _system_backup_lock=threading.Lock(),
+        _isler_kilit=threading.Lock(),
+        _kuyruk_calismasi=False,
+        _ceviri_calismasi=False,
+        _kuyruk=[],
+        _ceviri_kuyrugu=[],
+        _http_yazma_kosulu=threading.Condition(),
+        _http_yazma_istekleri=set(),
+        _kapatma_istegi=threading.Event(),
+    )
+
+    class RouteHandler:
+        def __init__(self, body: bytes = b"", headers: dict[str, str] | None = None):
+            self.headers = headers or {}
+            self.rfile = io.BytesIO(body)
+            self.wfile = io.BytesIO()
+            self.status_code = 0
+            self.sent_body = b""
+            self.allow_origin = True
+            self.allow_auth = True
+
+        def _origin_kontrol(self):
+            if not self.allow_origin:
+                self._send(403, '{"hata":"origin hatasi"}')
+                return False
+            return True
+
+        def _setup_yetkili(self):
+            if not self.allow_auth:
+                self._send(401, '{"hata":"giris gerekli"}')
+                return False
+            return True
+
+        def _json_oku(self):
+            return json.loads(self.rfile.read().decode("utf-8") or "{}")
+
+        def _send(self, code, body, ctype="application/json", ek_baslik=None):
+            self.status_code = code
+            self.sent_body = body.encode("utf-8") if isinstance(body, str) else body
+
+    h_vol = RouteHandler()
+    handle_setup_get(h_vol, urllib.parse.urlsplit("/api/volume-backups"), runtime)
+    assert h_vol.status_code == 200
+    assert json.loads(h_vol.sent_body)["drive_scan_enabled"] is True
+
+    h_list = RouteHandler()
+    handle_setup_get(h_list, urllib.parse.urlsplit("/api/volume-backups/drive-files"), runtime)
+    assert h_list.status_code == 200
+    list_data = json.loads(h_list.sent_body)
+    assert list_data["enabled"] is True
+    assert [item["rel_path"] for item in list_data["files"]] == ["Arsiv/eski.wuis.gpg"]
+
+    # Auth / origin / traversal guards
+    h_unauth = RouteHandler()
+    h_unauth.allow_auth = False
+    handle_setup_get(h_unauth, urllib.parse.urlsplit("/api/volume-backups/drive-files"), runtime)
+    assert h_unauth.status_code == 401
+
+    h_bad_origin = RouteHandler(b"{}")
+    h_bad_origin.allow_origin = False
+    handle_setup_post(h_bad_origin, urllib.parse.urlsplit("/api/volume-backups/restore-drive-file"), runtime)
+    assert h_bad_origin.status_code == 403
+
+    h_trav = RouteHandler(json.dumps({"path": "../evil.wuis.gpg", "password": "x"}).encode("utf-8"))
+    handle_setup_post(h_trav, urllib.parse.urlsplit("/api/volume-backups/restore-drive-file"), runtime)
+    assert h_trav.status_code == 400
+
+    # Wrong password must fail and NOT copy to backups/
+    h_wrong = RouteHandler(
+        json.dumps({"path": "Arsiv/eski.wuis.gpg", "password": "wrong", "copy_to_backups": True}).encode("utf-8")
+    )
+    handle_setup_post(h_wrong, urllib.parse.urlsplit("/api/volume-backups/restore-drive-file"), runtime)
+    assert h_wrong.status_code == 400
+    assert volume_backups.list_backups()["backups"] == []
+
+    # Valid restore with copy_to_backups=True
+    h_ok = RouteHandler(
+        json.dumps({
+            "path": "Arsiv/eski.wuis.gpg",
+            "password": "drive-pass",
+            "copy_to_backups": True,
+        }).encode("utf-8")
+    )
+    handle_setup_post(h_ok, urllib.parse.urlsplit("/api/volume-backups/restore-drive-file"), runtime)
+    assert h_ok.status_code == 200
+    ok_data = json.loads(h_ok.sent_body)
+    assert ok_data["kullanici_sayisi"] == 2
+    assert ok_data["copied_to_backups"] is True
+    assert import_calls[0]["bytes"] == b"drive-encrypted-archive"
+    assert checkpoint_calls == ["checkpoint"]
+    assert len(volume_backups.list_backups()["backups"]) == 1
+

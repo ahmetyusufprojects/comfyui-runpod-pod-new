@@ -2217,6 +2217,30 @@ class WebUIServer(http.server.ThreadingHTTPServer):
         super().server_close()
 
 
+def _maybe_start_restored_comfy():
+    comfy_restart = app_update.ROOT / 'restart-comfy'
+    if comfy_restart.is_file():
+        try:
+            pod_setup._launch_comfy()
+            comfy_restart.unlink()
+        except Exception as exc:
+            _system_event('ComfyUI yeniden başlatılamadı: ' + type(exc).__name__)
+        return
+    if os.environ.get('COLAB_SYSTEM_CACHE_DIR') and pod_setup._comfy_process is None:
+        try:
+            comfy_ready = (pod_setup.COMFY / '.pod-ready').is_file()
+            venv_ready = (pod_setup.ROOT / 'comfy-venv' / 'bin' / 'python').is_file()
+            has_comfy_model = any(
+                pod_setup._group_files_complete(group)
+                for group, cfg in pod_setup.CATALOG.items()
+                if cfg.get('engine') == 'comfy' and cfg.get('enabled', True)
+            )
+            if comfy_ready and venv_ready and has_comfy_model:
+                pod_setup._launch_comfy()
+        except Exception as exc:
+            _system_event('Önbellekten ComfyUI başlatılamadı: ' + type(exc).__name__)
+
+
 def _runpod_prepare():
     """Prepare RunPod persistence and services while installer stays available."""
     global _startup_error
@@ -2224,13 +2248,7 @@ def _runpod_prepare():
         pod_setup.prepare_data(DATA_ROOT, _auth_store)
         kasa.kalici_kopya = pod_setup.checkpoint
         _auth_store.kalici_kopya = pod_setup.checkpoint
-        comfy_restart = app_update.ROOT / 'restart-comfy'
-        if comfy_restart.is_file():
-            try:
-                pod_setup._launch_comfy()
-                comfy_restart.unlink()
-            except Exception as exc:
-                _system_event('ComfyUI yeniden başlatılamadı: ' + type(exc).__name__)
+        _maybe_start_restored_comfy()
     except Exception as exc:
         _startup_error = type(exc).__name__
         detail = " ".join(str(exc).split())
@@ -2338,13 +2356,7 @@ if __name__ == "__main__":
             pod_setup.prepare_data(DATA_ROOT, _auth_store)
             kasa.kalici_kopya = pod_setup.checkpoint
             _auth_store.kalici_kopya = pod_setup.checkpoint
-            comfy_restart = app_update.ROOT / 'restart-comfy'
-            if comfy_restart.is_file():
-                try:
-                    pod_setup._launch_comfy()
-                    comfy_restart.unlink()
-                except Exception as exc:
-                    _system_event('ComfyUI yeniden başlatılamadı: ' + type(exc).__name__)
+            _maybe_start_restored_comfy()
         except Exception as exc:
             _startup_error = type(exc).__name__
             detail = " ".join(str(exc).split())

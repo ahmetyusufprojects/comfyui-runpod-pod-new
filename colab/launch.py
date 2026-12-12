@@ -114,13 +114,24 @@ def _run_checked(
     return proc
 
 
+def _system_cache():
+    webui_str = str(WEBUI_DIR)
+    if webui_str not in sys.path:
+        sys.path.insert(0, webui_str)
+    from pod_setup_modules import system_cache
+
+    return system_cache
+
+
 def ensure_system_packages() -> None:
-    """Install missing apt packages (gnupg, ffmpeg)."""
+    """Install missing apt packages (gnupg, ffmpeg, zstd)."""
     missing = []
     if shutil.which("gpg") is None:
         missing.append("gnupg")
     if shutil.which("ffmpeg") is None:
         missing.append("ffmpeg")
+    if shutil.which("zstd") is None:
+        missing.append("zstd")
     if not missing:
         return
     print(f"[colab] Eksik sistem paketleri kuruluyor: {', '.join(missing)}", flush=True)
@@ -213,8 +224,8 @@ def _create_venv_fallback(venv_dir: Path, python_bin: Path) -> None:
         _run_checked([str(python_bin), str(get_pip), "--no-cache-dir", "-q"], label="get-pip.py")
 
 
-def ensure_venv() -> tuple[Path, Path]:
-    """Create or reuse /opt/webui-venv with Python 3.12 and pinned runtime dependencies."""
+def ensure_venv(system_cache_dir: Path | None = None) -> tuple[Path, Path]:
+    """Create, restore from Drive cache, or reuse /opt/webui-venv with Python 3.12."""
     python_bin = VENV_DIR / "bin" / "python"
     uv_bin = VENV_DIR / "bin" / "uv"
     stamp_file = VENV_DIR / ".webui-packages-stamp"
@@ -227,6 +238,18 @@ def ensure_venv() -> tuple[Path, Path]:
         and stamp_file.read_text(encoding="utf-8").strip() == expected_stamp
     ):
         return python_bin, uv_bin
+
+    if system_cache_dir is not None:
+        sc = _system_cache()
+        if sc.restore_webui_venv(
+            system_cache_dir,
+            venv_dir=VENV_DIR,
+            packages=PINNED_VENV_PACKAGES,
+            python_version=VENV_PYTHON_VERSION,
+            expected_packages_stamp=expected_stamp,
+        ):
+            print(f"[colab-cache] WebUI Python ortamı Google Drive'dan geri yüklendi: {VENV_DIR}", flush=True)
+            return python_bin, uv_bin
 
     bootstrap_uv = _ensure_uv_bootstrap()
     if bootstrap_uv is not None:
@@ -290,7 +313,47 @@ def ensure_venv() -> tuple[Path, Path]:
         )
 
     stamp_file.write_text(expected_stamp + "\n", encoding="utf-8")
-    return python_bin, (uv_bin if uv_bin.is_file() else (bootstrap_uv or uv_bin))
+    resolved_uv = uv_bin if uv_bin.is_file() else (bootstrap_uv or uv_bin)
+    if system_cache_dir is not None:
+        try:
+            saved = _system_cache().save_webui_venv(
+                system_cache_dir,
+                venv_dir=VENV_DIR,
+                packages=PINNED_VENV_PACKAGES,
+                python_version=VENV_PYTHON_VERSION,
+            )
+            print(f"[colab-cache] WebUI Python ortamı Google Drive'a kaydedildi: {saved}", flush=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"[colab-cache] UYARI: WebUI Python ortamı kaydedilemedi ({exc}).", flush=True)
+    return python_bin, resolved_uv
+
+
+def restore_runtime_layers(system_cache_dir: Path, runtime_root: Path) -> None:
+    """Restore cached ComfyUI and llama-server runtimes from Drive when absent locally."""
+    sc = _system_cache()
+    comfy_ref, llama_tag = sc.read_pod_setup_versions(WEBUI_DIR / "pod_setup.py")
+    try:
+        if sc.restore_comfy_runtime(
+            system_cache_dir,
+            comfy_root=runtime_root / "ComfyUI",
+            runtime_root=runtime_root,
+            expected_ref=comfy_ref,
+        ):
+            print("[colab-cache] ComfyUI çalışma ortamı Google Drive'dan geri yüklendi.", flush=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[colab-cache] UYARI: ComfyUI önbelleği geri yüklenemedi ({exc}).", flush=True)
+
+    llama_path = Path(os.environ.get("LLAMA_SERVER_PATH", str(runtime_root / "bin" / "llama-server")))
+    try:
+        if sc.restore_llama_runtime(
+            system_cache_dir,
+            runtime_root=runtime_root,
+            llama_server_path=llama_path,
+            expected_tag=llama_tag,
+        ):
+            print("[colab-cache] llama-server çalışma ortamı Google Drive'dan geri yüklendi.", flush=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[colab-cache] UYARI: llama-server önbelleği geri yüklenemedi ({exc}).", flush=True)
 
 
 def parse_node_version(raw: str) -> tuple[int, int, int] | None:
@@ -1081,6 +1144,14 @@ def build_server_env(
                 combined_list.append(normalized)
     combined_origins = ",".join(combined_list)
 
+    system_cache_dir = env.get("COLAB_SYSTEM_CACHE_DIR") or str(Path(volume_mount) / "system-cache")
+    drive_scan_root = (env.get("POD_DRIVE_SCAN_ROOT") or "").strip()
+    if not drive_scan_root:
+        mydrive = Path("/content/drive/MyDrive")
+        vol_path = Path(volume_mount)
+        if vol_path == mydrive or vol_path.is_relative_to(mydrive):
+            drive_scan_root = str(mydrive)
+
     env.update(
         {
             "WEBUI_RUNPOD": "1",
@@ -1096,6 +1167,7 @@ def build_server_env(
             "POD_FLEX_PREFIX": env.get("POD_FLEX_PREFIX") or "flex",
             "POD_BACKUP_PREFIX": env.get("POD_BACKUP_PREFIX") or "backups",
             "POD_VOLUME_LABEL": env.get("POD_VOLUME_LABEL") or "Google Drive",
+            "COLAB_SYSTEM_CACHE_DIR": system_cache_dir,
             "GPG_HOME": f"{runtime_root}/gnupg",
             "GPG_PATH": "/usr/bin/gpg",
             "HF_HOME": f"{runtime_root}/hf-cache",
@@ -1105,6 +1177,8 @@ def build_server_env(
             "WEBUI_ALLOWED_ORIGINS": combined_origins,
         }
     )
+    if drive_scan_root:
+        env["POD_DRIVE_SCAN_ROOT"] = drive_scan_root
     return env
 
 
@@ -1138,9 +1212,12 @@ def main() -> int:
     volume_mount.mkdir(parents=True, exist_ok=True)
     backup_prefix = (os.environ.get("POD_BACKUP_PREFIX") or "backups").strip() or "backups"
     (volume_mount / backup_prefix).mkdir(parents=True, exist_ok=True)
+    system_cache_dir = Path(os.environ.get("COLAB_SYSTEM_CACHE_DIR") or str(volume_mount / "system-cache"))
+    system_cache_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("POD_DRIVE_SCAN_ROOT", "/content/drive/MyDrive")
 
     ensure_system_packages()
-    venv_python, venv_uv = ensure_venv()
+    venv_python, venv_uv = ensure_venv(system_cache_dir=system_cache_dir)
     ensure_frontend_dist(volume_mount)
 
     runtime_root = Path(os.environ.get("POD_RUNTIME_ROOT", "/opt/runtime"))
@@ -1153,6 +1230,7 @@ def main() -> int:
     except OSError:
         pass
 
+    restore_runtime_layers(system_cache_dir, runtime_root)
     setup_models_symlink(runtime_root / "ComfyUI", volume_mount)
     resolve_secrets()
 

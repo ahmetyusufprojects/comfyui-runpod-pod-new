@@ -6,7 +6,7 @@ let passwordlessInstaller = false;
 let systemSettingsLoaded = false, systemSettingsData = null;
 let backupUploadToken = null, backupUploadKey = null;
 let selectedR2Backup = null, r2ListBusy = false, r2UploadToken = null, r2UploadKey = null;
-let selectedVolumeBackup = null, volumeListBusy = false, volumeEnabledState = false;
+let selectedVolumeBackup = null, volumeListBusy = false, volumeEnabledState = false, driveScanBusy = false, driveScannedOnce = false;
 
 async function api(path, options={}) {
   const response = await fetch(path, {cache:'no-store', credentials:'same-origin', ...options});
@@ -180,6 +180,12 @@ async function loadVolumeBackups(){
     const state=await api('/api/volume-backups');
     volumeEnabledState=Boolean(state.enabled);
     section.hidden=!volumeEnabledState;
+    const driveSection=$('driveImportSection');
+    if(driveSection){
+      const scanOn=Boolean(volumeEnabledState && state.drive_scan_enabled);
+      driveSection.hidden=!scanOn;
+      if(scanOn && !driveScannedOnce){ driveScannedOnce=true; void loadDriveFiles(); }
+    }
     if(!volumeEnabledState)return;
     const label=state.label||'Volume';
     $('volumeBackupHeading').textContent=`${label} Yedekleri`;
@@ -216,9 +222,73 @@ async function loadVolumeBackups(){
       });
       actions.append(download,restore,remove);row.append(info,actions);root.append(row);
     }
-  }catch(_){section.hidden=true;volumeEnabledState=false;}
+  }catch(_){section.hidden=true;volumeEnabledState=false;if($('driveImportSection'))$('driveImportSection').hidden=true;}
   finally{volumeListBusy=false;}
 }
+async function loadDriveFiles(){
+  if(driveScanBusy||!$('driveImportSection'))return;
+  driveScanBusy=true;
+  const btn=$('driveScanBtn'), root=$('driveFileList'), note=$('driveScanNote');
+  if(btn) btn.disabled=true;
+  try{
+    const state=await api('/api/volume-backups/drive-files');
+    if(!state.enabled){ $('driveImportSection').hidden=true; return; }
+    if(note) note.textContent=`${state.root_label||'Google Drive'} içindeki .wuis.gpg dosyalarını tarayın veya göreli yolu girin.`;
+    root.replaceChildren();
+    if(state.error){ const err=document.createElement('p'); err.className='error'; err.textContent=state.error; root.append(err); return; }
+    const items=state.files||[], vaults=state.vault_files||[];
+    if(!items.length){ const empty=document.createElement('p'); empty.className='muted empty-state'; empty.textContent='MyDrive içinde ek .wuis.gpg dosyası bulunamadı; göreli yolu aşağıya yazabilirsiniz.'; root.append(empty); }
+    for(const item of items){
+      const row=document.createElement('article'); row.className='backup-row';
+      const info=document.createElement('div'); info.className='backup-row-info';
+      const title=document.createElement('h3'); title.textContent=item.name||item.rel_path;
+      const meta=document.createElement('p'); meta.textContent=`${item.rel_path} · ${prettySize(item.size)} · ${formatDate(item.modified_at)}`;
+      info.append(title,meta);
+      const actions=document.createElement('div'); actions.className='backup-actions';
+      const select=document.createElement('button'); select.type='button'; select.textContent='Seç';
+      select.addEventListener('click',()=>{ $('driveRestorePath').value=item.rel_path||''; $('driveRestorePassword').focus(); });
+      actions.append(select); row.append(info,actions); root.append(row);
+    }
+    for(const v of vaults){
+      const row=document.createElement('article'); row.className='backup-row';
+      const info=document.createElement('div'); info.className='backup-row-info';
+      const title=document.createElement('h3'); title.textContent=v.name||v.rel_path;
+      const meta=document.createElement('p'); meta.textContent=`${v.rel_path} · ${prettySize(v.size)} · Tek kullanıcı kasası (.wui.gpg)`;
+      info.append(title,meta);
+      const badge=document.createElement('span'); badge.className='state'; badge.textContent='Tek kullanıcı kasası';
+      row.append(info,badge); root.append(row);
+    }
+  }catch(error){ if(root){ const err=document.createElement('p'); err.className='error'; err.textContent=error.message; root.replaceChildren(err); } }
+  finally{ driveScanBusy=false; if(btn) btn.disabled=false; }
+}
+$('driveScanBtn')?.addEventListener('click',loadDriveFiles);
+$('driveRestoreForm')?.addEventListener('submit',async event=>{
+  event.preventDefault();
+  const form=event.currentTarget, relPath=$('driveRestorePath').value.trim(), password=$('driveRestorePassword').value;
+  if(!relPath||!password)return;
+  if(!window.confirm(`“${relPath}” yedeği mevcut tüm kullanıcıları, kasaları ve genel ayarları değiştirecek. Devam edilsin mi?`))return;
+  const button=form.querySelector('button[type="submit"]'), status=$('driveRestoreStatus'), progress=$('driveRestoreProgress');
+  const copyToBackups=Boolean($('driveCopyToBackups')?.checked);
+  button.disabled=true;setSubmitting(form,true);status.hidden=false;progress.hidden=false;progress.removeAttribute('value');
+  const token=(window.crypto?.randomUUID?.()||`${Date.now()}-${Math.random()}`).replace(/[^a-f0-9]/gi,'').toLowerCase().padEnd(32,'0').slice(0,32);
+  try{
+    status.textContent='Yedek Google Drive’dan doğrulanıyor ve geri yükleniyor…';
+    const pending=api('/api/volume-backups/restore-drive-file',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:relPath,password,copy_to_backups:copyToBackups,token})});
+    let finished=false;pending.then(()=>{finished=true;},()=>{finished=true;});
+    while(!finished){
+      try{const state=await api('/api/backup-progress?token='+encodeURIComponent(token));updateBackupRestoreProgress(state,status,progress);}
+      catch{}
+      await new Promise(resolve=>setTimeout(resolve,850));
+    }
+    const result=await pending;
+    $('driveRestorePassword').value='';progress.value=100;
+    const queued=Number(result.kurulum_sirasina_eklenen||0);
+    status.textContent=`Google Drive’dan geri yüklendi · ${result.kullanici_sayisi||0} kullanıcı, ${result.lora_sayisi||0} LoRA.`+
+      (queued?` ${queued} eksik kurulum işi sıraya alındı.`:' Model ve kurulum kayıtları korundu.')+' Yedekteki hesapla yeniden giriş yap.';
+    if(copyToBackups) await loadVolumeBackups();
+  }catch(error){status.textContent=error.message;}
+  finally{button.disabled=false;setSubmitting(form,false);}
+});
 $('volumeRefresh')?.addEventListener('click',loadVolumeBackups);
 $('volumeRestoreClose')?.addEventListener('click',()=>{$('volumeRestorePanel').hidden=true;selectedVolumeBackup=null;});
 $('volumeCreateForm')?.addEventListener('submit',async event=>{

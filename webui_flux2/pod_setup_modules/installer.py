@@ -264,9 +264,68 @@ def _progress(group, stage, *, name=None, downloaded=None, total=None, rate=None
         print(" · ".join(parts), flush=True)
 
 
+def _save_colab_comfy_cache(*, force=False):
+    if not _ctx.os.environ.get("COLAB_SYSTEM_CACHE_DIR"):
+        return
+    from pod_setup_modules import system_cache
+
+    cache_dir = system_cache.get_cache_dir(_ctx.os.environ)
+    if cache_dir is None:
+        return
+    if not force and system_cache.has_comfy_runtime(cache_dir, expected_ref=_ctx.COMFY_REF):
+        return
+    try:
+        saved = system_cache.save_comfy_runtime(
+            cache_dir,
+            comfy_root=_ctx.COMFY,
+            runtime_root=_ctx.ROOT,
+            comfy_ref=_ctx.COMFY_REF,
+        )
+    except Exception as exc:
+        print(f"[colab-cache] UYARI: ComfyUI ortamı Drive'a kaydedilemedi ({type(exc).__name__}).", flush=True)
+        return
+    msg = "[colab-cache] ComfyUI çalışma ortamı Google Drive'a kaydedildi"
+    print(f"{msg}: {saved}", flush=True)
+    try:
+        with (_ctx.ROOT / "setup.log").open("a", encoding="utf-8") as log:
+            log.write(f"{msg}: {saved}\n")
+    except OSError:
+        pass
+
+
+def _save_colab_llama_cache(*, force=False):
+    if not _ctx.os.environ.get("COLAB_SYSTEM_CACHE_DIR"):
+        return
+    from pod_setup_modules import system_cache
+
+    cache_dir = system_cache.get_cache_dir(_ctx.os.environ)
+    if cache_dir is None:
+        return
+    if not force and system_cache.has_llama_runtime(cache_dir, expected_tag=_ctx.LLAMA_TAG):
+        return
+    try:
+        saved = system_cache.save_llama_runtime(
+            cache_dir,
+            runtime_root=_ctx.ROOT,
+            llama_server_path=_ctx.Path(_ctx.os.environ["LLAMA_SERVER_PATH"]),
+            llama_tag=_ctx.LLAMA_TAG,
+        )
+    except Exception as exc:
+        print(f"[colab-cache] UYARI: llama-server ortamı Drive'a kaydedilemedi ({type(exc).__name__}).", flush=True)
+        return
+    msg = "[colab-cache] llama-server çalışma ortamı Google Drive'a kaydedildi"
+    print(f"{msg}: {saved}", flush=True)
+    try:
+        with (_ctx.ROOT / "setup.log").open("a", encoding="utf-8") as log:
+            log.write(f"{msg}: {saved}\n")
+    except OSError:
+        pass
+
+
 def _install_custom_nodes(group, cancel):
     """Install pinned optional ComfyUI nodes only when their model group is requested."""
     item = _ctx.CATALOG[group]
+    installed_any = False
     for node in item.get("custom_nodes", []) or []:
         name = node["name"]
         revision = node["revision"]
@@ -311,6 +370,7 @@ def _install_custom_nodes(group, cancel):
                           "-r", str(safe_requirements)],
                          name + " Python paketleri", cancel=cancel, timeout=1800)
             marker.write_text(revision, encoding="ascii")
+            installed_any = True
         except Exception:
             if was_running:
                 try:
@@ -318,6 +378,7 @@ def _install_custom_nodes(group, cancel):
                 except Exception:
                     pass
             raise
+    return installed_any
 
 
 def _run():
@@ -338,18 +399,21 @@ def _run():
                 raise _ctx.DownloadCancelled("Bağımlı model hazır değil; bu iş güvenli biçimde durduruldu.")
             if item["engine"] == "comfy":
                 _ctx._progress(group, "ComfyUI bağımlılıkları hazırlanıyor")
-                _ctx._install_comfy(cancel_event)
-                _ctx._install_custom_nodes(group, cancel_event)
+                comfy_installed = _ctx._install_comfy(cancel_event)
+                nodes_installed = _ctx._install_custom_nodes(group, cancel_event)
                 if cancel_event.is_set():
                     raise _ctx.DownloadCancelled("ComfyUI hazırlığı iptal edildi.")
+                _save_colab_comfy_cache(force=bool(comfy_installed or nodes_installed))
                 _ctx._progress(group, "ComfyUI başlatılıyor")
                 _ctx._launch_comfy()
             elif item["engine"] == "translation":
                 _ctx._progress(group, "Çeviri çalışma ortamı hazırlanıyor")
-                _ctx._install_comfy(cancel_event)
+                comfy_installed = _ctx._install_comfy(cancel_event)
+                _save_colab_comfy_cache(force=bool(comfy_installed))
             elif item["engine"] == "llama":
                 _ctx._progress(group, "llama-server CUDA sürücüsü kontrol ediliyor")
-                _ctx._install_llama(cancel_event, group=group)
+                llama_installed = _ctx._install_llama(cancel_event, group=group)
+                _save_colab_llama_cache(force=bool(llama_installed))
             else:
                 raise RuntimeError("Model grubu için bilinmeyen çalışma ortamı.")
             optional_failures = []
@@ -449,7 +513,7 @@ def _command(args, label, *, cwd=None, cancel=None, timeout=1800, progress=None)
 def _install_comfy(cancel):
     marker = _ctx.COMFY / ".pod-ready"
     if marker.exists() and marker.read_text() == _ctx.COMFY_REF:
-        return
+        return False
     _ctx.COMFY.mkdir(parents=True, exist_ok=True)
     start = _ctx.time.monotonic()
 
@@ -506,6 +570,7 @@ def _install_comfy(cancel):
     stage_done("ComfyUI Python paketleri", before)
     marker.write_text(_ctx.COMFY_REF)
     stage_done("Toplam ComfyUI hazırlığı", start)
+    return True
 
 
 def _gpu_memory():
@@ -632,7 +697,7 @@ def _install_llama(cancel, group="llama"):
     if marker.exists() and marker.read_text() == _ctx.LLAMA_TAG:
         devices = _ctx._llama_cuda_devices(target)
         if _ctx.re.search(r"(?m)^\s*CUDA0:", devices):
-            return
+            return False
         marker.unlink(missing_ok=True)
         _ctx.shutil.rmtree(llama, ignore_errors=True)
         target.unlink(missing_ok=True)
@@ -670,6 +735,7 @@ def _install_llama(cancel, group="llama"):
                   next(line.strip() for line in devices.splitlines()
                        if line.lstrip().startswith("CUDA0:")) + "\n")
     marker.write_text(_ctx.LLAMA_TAG)
+    return True
 
 
 def _tree_size(directory):

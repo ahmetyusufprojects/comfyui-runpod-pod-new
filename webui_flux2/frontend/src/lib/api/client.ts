@@ -65,11 +65,29 @@ export interface BackupEntry {
   has_media?: boolean | null;
 }
 
+export interface DriveBackupFile {
+  rel_path: string;
+  name: string;
+  size: number;
+  modified_at?: string;
+  kind?: "system" | "vault";
+}
+
+export interface DriveFilesState {
+  enabled: boolean;
+  root_label: string;
+  error?: string;
+  truncated?: boolean;
+  files: DriveBackupFile[];
+  vault_files?: DriveBackupFile[];
+}
+
 export interface VolumeBackupsState {
   enabled: boolean;
   label: string;
   path: string;
   error: string;
+  drive_scan_enabled?: boolean;
   backups: BackupEntry[];
 }
 

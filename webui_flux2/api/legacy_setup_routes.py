@@ -28,7 +28,7 @@ def _send_backup_stream(handler, item, object_id):
         body.close()
 
 
-def _execute_system_backup_import(handler, runtime, temp, parola, *, token=None, retained_upload=False):
+def _execute_system_backup_import(handler, runtime, temp, parola, *, token=None, retained_upload=False, on_success=None):
     length = runtime.os.path.getsize(temp)
     try:
         free_bytes = runtime.shutil.disk_usage(runtime.DATA_ROOT).free
@@ -77,6 +77,10 @@ def _execute_system_backup_import(handler, runtime, temp, parola, *, token=None,
                 result['lora_sayisi'] = merged['lora_count']
                 result['kurulum_sirasina_eklenen'] = merged.get('queued_after_restore', 0)
                 runtime.pod_setup.checkpoint()
+                if on_success is not None:
+                    extra = on_success(temp)
+                    if isinstance(extra, dict):
+                        result.update(extra)
                 if token:
                     runtime._backup_progress_set(token, status='complete', stage='Geri yükleme tamamlandı; eksik kurulum sırası başlatıldı', files=0, bytes=length, error='')
                     if retained_upload:
@@ -173,9 +177,11 @@ def handle_setup_get(self, parsed, runtime):
             self._send(200, runtime.json.dumps({
                 'enabled': False, 'label': 'Volume', 'path': '',
                 'error': 'Volume yedek modülü yüklenemedi.', 'backups': [],
+                'drive_scan_enabled': False,
             }, ensure_ascii=False))
             return
         state = dict(vb.status())
+        state['drive_scan_enabled'] = bool(vb.drive_scan_status().get('enabled'))
         if state.get('enabled'):
             try:
                 state.update(vb.list_backups())
@@ -185,6 +191,32 @@ def handle_setup_get(self, parsed, runtime):
         else:
             state['backups'] = []
         self._send(200, runtime.json.dumps(state, ensure_ascii=False))
+        return
+    if parsed.path == '/api/volume-backups/drive-files':
+        if not self._setup_yetkili():
+            return
+        vb = getattr(runtime, 'volume_backups', None)
+        if vb is None:
+            self._send(200, runtime.json.dumps({
+                'enabled': False, 'root_label': 'Google Drive',
+                'files': [], 'vault_files': [], 'truncated': False,
+                'error': 'Volume yedek modülü yüklenemedi.',
+            }, ensure_ascii=False))
+            return
+        scan_state = dict(vb.drive_scan_status())
+        if scan_state.get('enabled'):
+            try:
+                scan_state.update(vb.scan_drive_backups())
+            except vb.VolumeBackupError as exc:
+                scan_state['files'] = []
+                scan_state['vault_files'] = []
+                scan_state['truncated'] = False
+                scan_state['error'] = str(exc)[:240]
+        else:
+            scan_state['files'] = []
+            scan_state['vault_files'] = []
+            scan_state['truncated'] = False
+        self._send(200, runtime.json.dumps(scan_state, ensure_ascii=False))
         return
     if parsed.path == '/api/volume-backups/download':
         if not self._setup_yetkili():
@@ -503,6 +535,93 @@ def handle_setup_post(self, parsed, runtime):
             self._send(400, runtime.json.dumps({'hata': str(exc)[:240]}, ensure_ascii=False))
             return
         _execute_system_backup_import(self, runtime, temp, parola, token=token, retained_upload=False)
+        return
+    if parsed.path == '/api/volume-backups/restore-drive-file':
+        if not self._setup_yetkili():
+            return
+        vb = getattr(runtime, 'volume_backups', None)
+        if vb is None:
+            self._send(503, '{"hata":"Volume yedek modülü yüklenemedi."}')
+            return
+        request = self._json_oku()
+        if '__hata__' in request:
+            self._send(400, runtime.json.dumps({'hata': request['__hata__']}))
+            return
+        rel_path = request.get('path')
+        parola = request.get('password')
+        if not isinstance(parola, str) or not parola:
+            parola = self.headers.get('X-Backup-Password') or ''
+        if not parola:
+            self._send(400, '{"hata":"Yedek parolası gerekli."}')
+            return
+        token = request.get('token')
+        if token is not None and not runtime._backup_upload_path(token):
+            self._send(400, '{"hata":"Yedek oturumu geçersiz."}')
+            return
+        copy_to_backups = bool(request.get('copy_to_backups'))
+        try:
+            source_path = vb.resolve_drive_file(rel_path)
+            total = int(source_path.stat().st_size)
+        except vb.VolumeBackupError as exc:
+            msg = str(exc)
+            status = 404 if 'bulunamadı' in msg else 503 if ('yapılandırılmamış' in msg or 'bağlı değil' in msg or 'erişilebilir değil' in msg) else 400
+            self._send(status, runtime.json.dumps({'hata': msg[:240]}, ensure_ascii=False))
+            return
+        except OSError as exc:
+            self._send(400, runtime.json.dumps({'hata': f'Drive dosyası okunamadı ({type(exc).__name__}).'}, ensure_ascii=False))
+            return
+        if total <= 0 or total > 100 * 1024 * 1024 * 1024:
+            self._send(413, '{"hata":"Yedek boş veya 100 GiB sınırını aşıyor."}')
+            return
+        try:
+            free_bytes = runtime.shutil.disk_usage(runtime.DATA_ROOT).free
+        except OSError:
+            free_bytes = 0
+        if free_bytes < total * 3 + 512 * 1024 * 1024:
+            self._send(507, '{"hata":"Yedeği güvenle geri yüklemek için geçici diskte yeterli boş alan yok."}')
+            return
+        fd, temp = runtime.tempfile.mkstemp(prefix='drive-import-', suffix='.wuis.gpg')
+        runtime.os.close(fd)
+        cb = runtime._r2_progress_callback(token, 'Yedek Google Drive’dan geçici diske alınıyor', total) if token else None
+        try:
+            if token:
+                runtime._backup_progress_set(token, status='running', stage='Yedek Google Drive’dan geçici diske alınıyor', bytes=0, total=total, error='')
+            with open(source_path, 'rb') as src, open(temp, 'wb') as dst:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    if cb is not None:
+                        cb(len(chunk))
+                dst.flush()
+                runtime.os.fsync(dst.fileno())
+        except OSError as exc:
+            try:
+                runtime.os.remove(temp)
+            except OSError:
+                pass
+            if token:
+                runtime._backup_progress_set(token, status='error', stage='Yedek okunamadı', error=str(exc)[:240])
+            self._send(400, runtime.json.dumps({'hata': f'Drive dosyası okunamadı ({type(exc).__name__}).'}, ensure_ascii=False))
+            return
+
+        def maybe_copy_to_backups(staged_temp):
+            if not copy_to_backups:
+                return {}
+            try:
+                backup_dir = vb._resolve_backup_dir()
+                if source_path.parent.resolve() == backup_dir.resolve():
+                    return {'copied_to_backups': False}
+                display_name = source_path.name[:-9] if source_path.name.lower().endswith('.wuis.gpg') else source_path.stem
+                uploaded = vb.upload_file(staged_temp, source_path.name, metadata={'name': display_name})
+                return {'copied_to_backups': True, 'copied_backup_id': uploaded['id']}
+            except Exception as exc:
+                return {'copied_to_backups': False, 'copy_error': str(exc)[:180]}
+
+        _execute_system_backup_import(
+            self, runtime, temp, parola, token=token, retained_upload=False, on_success=maybe_copy_to_backups
+        )
         return
     if parsed.path == '/api/volume-backups/delete':
         if not self._setup_yetkili():

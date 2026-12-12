@@ -86,6 +86,19 @@
             <div id="volumeRestoreStatus" class="task-status" role="status" hidden></div>
             <progress id="volumeRestoreProgress" max="100" value="0" hidden></progress>
           </section>
+          <section id="driveImportSection" class="panel restore-panel" hidden>
+            <div class="section-title"><div><p class="eyebrow">GOOGLE DRIVE TARAMASI</p><h2>Google Drive'daki Mevcut Yedek Dosyasını İçe Aktar</h2></div><button id="driveScanBtn" type="button" class="quiet">Drive'ı Tara</button></div>
+            <p id="driveScanNote" class="muted">MyDrive içindeki mevcut .wuis.gpg sistem yedeklerini tarayın veya göreli dosya yolunu girin.</p>
+            <div id="driveFileList" class="backup-list"></div>
+            <form id="driveRestoreForm" class="stack-form">
+              <label>Drive dosya yolu (göreli)<input id="driveRestorePath" placeholder="Örn. yedek.wuis.gpg veya Yedekler/sistem.wuis.gpg" required></label>
+              <label>Drive yedeği parolası<input id="driveRestorePassword" type="password" autocomplete="current-password" required></label>
+              <label class="check-row"><input id="driveCopyToBackups" type="checkbox"><span><b>Yedekler klasörüne de kopyala</b><small>Başarılı geri yükleme sonrası yedeği MoodyWebUI/backups/ dizinine de kopyalar.</small></span></label>
+              <button type="submit">Drive'dan Geri Yükle</button>
+            </form>
+            <div id="driveRestoreStatus" class="task-status" role="status" hidden></div>
+            <progress id="driveRestoreProgress" max="100" value="0" hidden></progress>
+          </section>
         </section>
         <section class="panel backup-hero">
           <div><p class="eyebrow">ÖZEL R2 DEPOSU</p><h2>Şifreli sistem yedekleri</h2>

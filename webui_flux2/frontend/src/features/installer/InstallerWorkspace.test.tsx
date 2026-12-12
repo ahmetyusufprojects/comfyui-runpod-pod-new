@@ -231,10 +231,17 @@ describe("React kurucu alanı", () => {
       if (path === "/api/pod-kurulum") return { gruplar: [] };
       if (path === "/api/volume-backups") return {
         enabled: true,
+        drive_scan_enabled: true,
         label: "Google Drive",
         path: "/content/drive/MyDrive/MoodyWebUI/backups",
         error: "",
         backups: [{ id: "20260101T000000Z_0123456789abcdef0123456789abcdef_drive.wuis.gpg", name: "Drive Yedeği", size: 2048, created_at: "2026-01-01T00:00:00+00:00", has_media: false }],
+      };
+      if (path === "/api/volume-backups/drive-files") return {
+        enabled: true,
+        root_label: "Google Drive (MyDrive)",
+        files: [{ rel_path: "Yedekler/eski.wuis.gpg", name: "eski.wuis.gpg", size: 4096 }],
+        vault_files: [{ rel_path: "kasa.wui.gpg", name: "kasa.wui.gpg", size: 512 }],
       };
       if (path === "/api/r2-backups") return {
         configured: false,
@@ -250,6 +257,11 @@ describe("React kurucu alanı", () => {
     fireEvent.click(screen.getByRole("button", { name: "Yedekler" }));
     expect(await screen.findByRole("heading", { name: "Google Drive Yedekleri" })).toBeInTheDocument();
     expect(screen.getByText("Drive Yedeği")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Google Drive'daki Mevcut Yedek Dosyasını İçe Aktar" })).toBeInTheDocument();
+    expect(await screen.findByText("eski.wuis.gpg")).toBeInTheDocument();
+    expect(screen.getByText("Tek kullanıcı kasası (.wui.gpg)")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Seç" }));
+    expect(screen.getByLabelText("Drive dosya yolu (göreli)")).toHaveValue("Yedekler/eski.wuis.gpg");
     expect(screen.queryByText(/RunPod Secret ayarları eksik/)).not.toBeInTheDocument();
     expect(screen.getByText(/Cloudflare R2 yedekleri \(isteğe bağlı/)).toBeInTheDocument();
   });
