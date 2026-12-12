@@ -1325,3 +1325,165 @@ def test_colab_status_tiers_and_non_colab_regression(monkeypatch, tmp_path):
     assert by_id_nc["flux"]["drive_cached"] is False
     assert by_id_nc["flux"]["storage_tier"] == "remote"
     assert by_id_nc["flux"]["estimated_stage_sec"] == 0
+
+
+def test_low_priority_cmd_and_aria2c_disk_cache(monkeypatch, tmp_path):
+    downloads, ctx, runtime, drive, _events = _load_downloads(monkeypatch, tmp_path)
+    system_cache = importlib.import_module("pod_setup_modules.system_cache")
+
+    # 1. Both ionice and nice present (fake paths so _select_ionice_prefix uses -c 3 without probing)
+    monkeypatch.setattr(
+        downloads.shutil,
+        "which",
+        lambda name: f"/fake/bin/{name}" if name in ("ionice", "nice", "aria2c") else None,
+    )
+    wrapped = downloads._low_priority_cmd(["/fake/bin/aria2c", "-x", "16"])
+    assert wrapped == [
+        "/fake/bin/ionice", "-c", "3",
+        "/fake/bin/nice", "-n", "15",
+        "/fake/bin/aria2c", "-x", "16",
+    ]
+
+    # 2. Fallback to ionice -c 2 -n 7 when ionice -c 3 fails on a real binary path
+    fake_ionice = tmp_path / "ionice"
+    fake_ionice.write_text("#!/bin/sh\n", encoding="utf-8")
+    downloads._IONICE_PREFIX_CACHE.clear()
+    monkeypatch.setattr(
+        downloads.shutil,
+        "which",
+        lambda name: str(fake_ionice) if name == "ionice" else ("/fake/bin/nice" if name == "nice" else None),
+    )
+
+    def fake_run(cmd, **_kwargs):
+        rc = 1 if "-c" in cmd and "3" in cmd else 0
+        return SimpleNamespace(returncode=rc)
+
+    monkeypatch.setattr(ctx.subprocess, "run", fake_run)
+    wrapped_fallback = downloads._low_priority_cmd(["tar", "-cf", "out.tar"])
+    assert wrapped_fallback == [
+        str(fake_ionice), "-c", "2", "-n", "7",
+        "/fake/bin/nice", "-n", "15",
+        "tar", "-cf", "out.tar",
+    ]
+
+    # 3. Graceful degradation when neither ionice nor nice is available
+    monkeypatch.setattr(downloads.shutil, "which", lambda _name: None)
+    assert downloads._low_priority_cmd(["python", "-c", "pass"]) == ["python", "-c", "pass"]
+
+    # 4. Windows no-op
+    monkeypatch.setattr(downloads.os, "name", "nt")
+    monkeypatch.setattr(downloads.shutil, "which", lambda name: f"/fake/bin/{name}")
+    assert downloads._low_priority_cmd(["aria2c", "-x", "16"]) == ["aria2c", "-x", "16"]
+    monkeypatch.setattr(downloads.os, "name", "posix")
+
+    # 5. system_cache._low_priority_cmd behaves identically
+    monkeypatch.setattr(system_cache.shutil, "which", lambda _name: None)
+    assert system_cache._low_priority_cmd(["tar", "-cf", "a.tar"]) == ["tar", "-cf", "a.tar"]
+
+    # 6. aria2c command includes --disk-cache=32M and low-priority wrapper
+    monkeypatch.setenv("WEBUI_COLAB", "1")
+    monkeypatch.setattr(
+        downloads.shutil,
+        "which",
+        lambda name: f"/fake/bin/{name}" if name in ("ionice", "nice", "aria2c") else None,
+    )
+    seen_cmds: list[list[str]] = []
+    dest_part = runtime / "model.part"
+
+    def fake_popen(cmd, **_kwargs):
+        seen_cmds.append(list(cmd))
+        dest_part.write_bytes(b"ok")
+        return SimpleNamespace(returncode=0, poll=lambda: 0)
+
+    monkeypatch.setattr(ctx.subprocess, "Popen", fake_popen)
+    ok = downloads._aria2c_download(
+        "https://example.com/m.safetensors",
+        dest_part,
+        {"name": "m.safetensors", "size": 2},
+        threading.Event(),
+        "zimage",
+    )
+    assert ok is True
+    assert len(seen_cmds) == 1
+    assert seen_cmds[0][:5] == ["/fake/bin/ionice", "-c", "3", "/fake/bin/nice", "-n"]
+    assert "/fake/bin/aria2c" in seen_cmds[0]
+    assert "--disk-cache=32M" in seen_cmds[0]
+
+
+def test_storage_status_caches_drive_archive_stats_and_invalidates(monkeypatch, tmp_path):
+    models_dir = tmp_path / "models"
+    drive_models = tmp_path / "drive_models"
+    (models_dir / "unet").mkdir(parents=True, exist_ok=True)
+    (drive_models / "unet").mkdir(parents=True, exist_ok=True)
+    drive_file = drive_models / "unet" / "flux.safetensors"
+    drive_file.write_bytes(b"0123456789")
+
+    catalog = {
+        "flux": {
+            "label": "Flux 2 Klein",
+            "enabled": True,
+            "engine": "comfy",
+            "files": [{"dir": "unet", "name": "flux.safetensors", "size": 10}],
+            "depends_on": [],
+        },
+    }
+    ctx = SimpleNamespace(
+        os=os,
+        Path=Path,
+        shutil=shutil,
+        _lock=threading.Lock(),
+        CATALOG=catalog,
+        MODELS=models_dir,
+        _state={},
+        _active=None,
+        _queue=[],
+        _active_progress={},
+        _ready=False,
+        _comfy_process=None,
+        _group_files_complete=lambda _g: False,
+        _group_files_verified=lambda _g: False,
+        _model_verified=lambda p, _f: p.is_file(),
+        _runtime_available=lambda _g: False,
+        storage_status=lambda: {"storage_mode": "drive_manual", "platform": "colab"},
+        drive_sync_status=lambda: {"active": False, "queued": [], "current_name": None, "copied": 0, "total": 0, "rate_mb_s": None, "error": None},
+    )
+    monkeypatch.setitem(sys.modules, "pod_setup", ctx)
+    sys.modules.pop("pod_setup_modules.storage", None)
+    storage = importlib.import_module("pod_setup_modules.storage")
+    storage.invalidate_drive_archive_cache()
+
+    monkeypatch.setenv("WEBUI_COLAB", "1")
+    monkeypatch.setenv("COLAB_DRIVE_MODELS_DIR", str(drive_models))
+
+    stat_calls = [0]
+    orig_stat = Path.stat
+
+    def counting_stat(self, *args, **kwargs):
+        if self == drive_file:
+            stat_calls[0] += 1
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", counting_stat)
+
+    st1 = storage.status()
+    assert st1["gruplar"][0]["drive_cached"] is True
+    assert stat_calls[0] == 1
+
+    # Subsequent polls within TTL must hit the cache and issue zero Drive stat() calls
+    st2 = storage.status()
+    st3 = storage.status()
+    assert st2["gruplar"][0]["drive_cached"] is True
+    assert st3["gruplar"][0]["drive_cached"] is True
+    assert stat_calls[0] == 1
+
+    # Deleting the file behind the scenes stays cached until invalidated
+    drive_file.unlink()
+    st4 = storage.status()
+    assert st4["gruplar"][0]["drive_cached"] is True
+    assert stat_calls[0] == 1
+
+    # Invalidating forces a fresh Drive stat()
+    storage.invalidate_drive_archive_cache()
+    st5 = storage.status()
+    assert st5["gruplar"][0]["drive_cached"] is False
+    assert stat_calls[0] == 2

@@ -141,6 +141,7 @@ from pod_setup_modules.settings import (
 from pod_setup_modules.storage import (
     checkpoint,
     clear_rebuildable_storage,
+    invalidate_drive_archive_cache,
     prepare_data,
     refresh_data_lock,
     status,

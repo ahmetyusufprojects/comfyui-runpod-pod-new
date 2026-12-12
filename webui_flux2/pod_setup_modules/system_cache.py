@@ -24,6 +24,48 @@ COMFY_RUNTIME_LAYER = "comfy-runtime"
 LLAMA_RUNTIME_LAYER = "llama-runtime"
 
 
+_IONICE_PREFIX_CACHE: dict[str, list[str]] = {}
+
+
+def _select_ionice_prefix(ionice_bin: str) -> list[str]:
+    cached = _IONICE_PREFIX_CACHE.get(ionice_bin)
+    if cached is not None:
+        return list(cached)
+    if not Path(ionice_bin).is_file():
+        return [ionice_bin, "-c", "3"]
+    for args in (["-c", "3"], ["-c", "2", "-n", "7"]):
+        try:
+            proc = subprocess.run(
+                [ionice_bin, *args, "true"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+            if proc.returncode == 0:
+                selected = [ionice_bin, *args]
+                _IONICE_PREFIX_CACHE[ionice_bin] = selected
+                return list(selected)
+        except (OSError, subprocess.SubprocessError):
+            break
+    _IONICE_PREFIX_CACHE[ionice_bin] = []
+    return []
+
+
+def _low_priority_cmd(cmd: list[str]) -> list[str]:
+    """Prefix heavy archive commands with idle I/O and low CPU priority on POSIX."""
+    if os.name == "nt":
+        return list(cmd)
+    prefix: list[str] = []
+    ionice_bin = shutil.which("ionice")
+    if ionice_bin:
+        prefix.extend(_select_ionice_prefix(ionice_bin))
+    nice_bin = shutil.which("nice")
+    if nice_bin:
+        prefix.extend([nice_bin, "-n", "15"])
+    return prefix + list(cmd)
+
+
 def get_cache_dir(environ: dict[str, str] | None = None) -> Path | None:
     """Return the configured Drive system-cache path, or None outside Colab."""
     if os.name == "nt":
@@ -108,7 +150,13 @@ def _create_tar_archive(
             cmd.append(f"--exclude={pattern}")
         cmd.extend(members)
     try:
-        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        subprocess.run(
+            _low_priority_cmd(cmd),
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
         os.replace(tmp_path, archive_path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -118,7 +166,13 @@ def _create_tar_archive(
 def _extract_tar_archive(archive_path: Path, *, dest_dir: Path, use_zstd: bool) -> None:
     dest_dir.mkdir(parents=True, exist_ok=True)
     cmd = ["tar", "--zstd" if use_zstd else "-z", "-xf", str(archive_path), "-C", str(dest_dir)]
-    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    subprocess.run(
+        _low_priority_cmd(cmd),
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
 
 
 def compute_venv_stamp(packages: Iterable[str], python_version: str) -> str:

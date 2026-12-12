@@ -50,6 +50,60 @@ def _which(binary: str) -> str | None:
     return shutil.which(binary)
 
 
+_IONICE_PREFIX_CACHE: dict[str, list[str]] = {}
+
+
+def _select_ionice_prefix(ionice_bin: str) -> list[str]:
+    cached = _IONICE_PREFIX_CACHE.get(ionice_bin)
+    if cached is not None:
+        return list(cached)
+    if not Path(ionice_bin).is_file():
+        return [ionice_bin, "-c", "3"]
+    for args in (["-c", "3"], ["-c", "2", "-n", "7"]):
+        try:
+            proc = _ctx.subprocess.run(
+                [ionice_bin, *args, "true"],
+                stdout=_ctx.subprocess.DEVNULL,
+                stderr=_ctx.subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+            if proc.returncode == 0:
+                selected = [ionice_bin, *args]
+                _IONICE_PREFIX_CACHE[ionice_bin] = selected
+                return list(selected)
+        except (OSError, _ctx.subprocess.SubprocessError):
+            break
+    _IONICE_PREFIX_CACHE[ionice_bin] = []
+    return []
+
+
+def _low_priority_cmd(cmd: list[str]) -> list[str]:
+    """Prefix heavy background commands with idle I/O and low CPU priority on POSIX."""
+    if os.name == "nt":
+        return list(cmd)
+    prefix: list[str] = []
+    ionice_bin = _which("ionice")
+    if ionice_bin:
+        prefix.extend(_select_ionice_prefix(ionice_bin))
+    nice_bin = _which("nice")
+    if nice_bin:
+        prefix.extend([nice_bin, "-n", "15"])
+    return prefix + list(cmd)
+
+
+def _invalidate_drive_cache(path=None) -> None:
+    fn = getattr(_ctx, "invalidate_drive_archive_cache", None)
+    if callable(fn):
+        fn(path)
+        return
+    try:
+        from pod_setup_modules.storage import invalidate_drive_archive_cache
+    except ImportError:
+        from .storage import invalidate_drive_archive_cache
+    invalidate_drive_archive_cache(path)
+
+
 def _disk_usage(path: Path):
     ctx_shutil = getattr(_ctx, "shutil", None)
     if ctx_shutil is not None and ctx_shutil is not shutil:
@@ -223,11 +277,13 @@ def _copy_to_drive(source: Path, dest: Path, file: dict, lock, state: dict, canc
                         state["rate_mb_s"] = round(rate, 2)
                     last_report = now
                     previous_copied = copied
+                _REAL_TIME_SLEEP(0.01)
             dst_stream.flush()
         if cancel_event.is_set():
             raise _DriveSyncCancelled()
         os.replace(tmp_dest, dest)
         _write_verification(dest, file)
+        _invalidate_drive_cache(dest)
         with lock:
             state["copied"] = copied
         _log_line(f"[pod-setup] Drive arşivine yedeklendi: {file['name']}")
@@ -277,6 +333,7 @@ def _drive_aria2_download(
     cmd = [
         aria2c_bin, "-x", "16", "-s", "16", "-k", "8M",
         "--min-split-size=8M", "--file-allocation=none",
+        "--disk-cache=32M",
         "--continue=true", "--max-tries=6", "--retry-wait=5",
         "--auto-file-renaming=false", "--allow-overwrite=true",
         "--console-log-level=warn", "--summary-interval=0",
@@ -285,6 +342,7 @@ def _drive_aria2_download(
     for key, value in (headers or {}).items():
         cmd.extend(["--header", f"{key}: {value}"])
     cmd.append(url)
+    cmd = _low_priority_cmd(cmd)
 
     while True:
         if cancel_event.is_set():
@@ -385,7 +443,7 @@ except Exception:
             yielded = False
             with (runtime_root / "setup.log").open("ab") as log:
                 process = _ctx.subprocess.Popen(
-                    [_ctx.sys.executable, "-c", helper],
+                    _low_priority_cmd([_ctx.sys.executable, "-c", helper]),
                     stdin=_ctx.subprocess.PIPE,
                     stdout=log,
                     stderr=_ctx.subprocess.STDOUT,
@@ -445,6 +503,7 @@ def _download_remote_to_drive(dest: Path, file: dict, lock, state: dict, cancel_
             raise RuntimeError("Model dosyasının bütünlüğü doğrulanamadı.")
         os.replace(tmp_dest, dest)
         _write_verification(dest, file)
+        _invalidate_drive_cache(dest)
         final_size = dest.stat().st_size if dest.is_file() else int(file.get("size") or 0)
         with lock:
             state["copied"] = final_size
@@ -597,6 +656,7 @@ def cancel_drive_sync() -> dict:
         Path(str(tmp_path) + ".aria2").unlink(missing_ok=True)
     with lock:
         _reset_sync_state(state)
+    _invalidate_drive_cache()
     return drive_sync_status()
 
 
@@ -698,6 +758,7 @@ def _stage_from_drive(drive_source: Path, target: Path, file: dict, cancel, grou
                     )
                     last_report = now
                     previous_copied = copied
+                _REAL_TIME_SLEEP(0)
             dst_stream.flush()
             os.fsync(dst_stream.fileno())
         if hasher is not None and hasher.hexdigest().lower() != expected:
@@ -825,6 +886,7 @@ def _promote_to_target(
             return False
         source.replace(target)
         _ctx._write_verification(target, file)
+        _invalidate_drive_cache(target)
         return True
     tmp_dest = target.with_name(target.name + ".tmp")
     total = source.stat().st_size if source.is_file() else file.get("size")
@@ -861,6 +923,7 @@ def _promote_to_target(
                     )
                     last_report = now
                     previous_copied = copied
+                _REAL_TIME_SLEEP(0)
             dst_stream.flush()
             if not is_drive:
                 os.fsync(dst_stream.fileno())
@@ -869,6 +932,7 @@ def _promote_to_target(
             return False
         os.replace(tmp_dest, target)
         _ctx._write_verification(target, file)
+        _invalidate_drive_cache(target)
         return True
     except BaseException:
         tmp_dest.unlink(missing_ok=True)
@@ -920,6 +984,7 @@ def _aria2c_download(
         "8M",
         "--min-split-size=8M",
         "--file-allocation=none",
+        "--disk-cache=32M",
         "--continue=true",
         "--max-tries=6",
         "--retry-wait=5",
@@ -935,6 +1000,7 @@ def _aria2c_download(
     for key, value in (headers or {}).items():
         cmd.extend(["--header", f"{key}: {value}"])
     cmd.append(url)
+    cmd = _low_priority_cmd(cmd)
 
     previous_time = _ctx.time.monotonic()
     previous_size = dest_part.stat().st_size if dest_part.exists() else 0
@@ -1001,7 +1067,7 @@ def _run_urllib_helper(helper: str, payload: bytes, temp: Path, file: dict, canc
     try:
         with (runtime_root / "setup.log").open("ab") as log:
             process = _ctx.subprocess.Popen(
-                [_ctx.sys.executable, "-c", helper],
+                _low_priority_cmd([_ctx.sys.executable, "-c", helper]),
                 stdin=_ctx.subprocess.PIPE,
                 stdout=log,
                 stderr=_ctx.subprocess.STDOUT,
@@ -1220,7 +1286,7 @@ except HfHubHTTPError as e:
                 try:
                     with root_log.open("ab") as log:
                         process = _ctx.subprocess.Popen(
-                            [_ctx.sys.executable, "-c", helper],
+                            _low_priority_cmd([_ctx.sys.executable, "-c", helper]),
                             stdin=_ctx.subprocess.PIPE,
                             stdout=log,
                             stderr=_ctx.subprocess.STDOUT,
@@ -1606,6 +1672,7 @@ def _valid_model(path, file, *, cancel=None, group=None):
                     )
                     last_report = now
                     previous_hashed = hashed
+            _REAL_TIME_SLEEP(0)
     return hasher.hexdigest().lower() == expected_lower
 
 

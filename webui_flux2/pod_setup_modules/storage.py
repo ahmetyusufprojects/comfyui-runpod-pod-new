@@ -4,6 +4,9 @@ Shared runtime state and public compatibility API live in pod_setup.
 """
 
 import re
+import stat as _stat
+import threading
+import time
 import pod_setup as _ctx
 
 try:
@@ -212,6 +215,54 @@ def _file_size_matches(path, file_spec):
     return expected <= 0 or actual == expected
 
 
+_DRIVE_ARCHIVE_CACHE_LOCK = threading.Lock()
+_DRIVE_ARCHIVE_CACHE: dict[tuple[str, int], tuple[float, tuple[bool, int]]] = {}
+_DRIVE_ARCHIVE_CACHE_TTL = 5.0
+
+
+def invalidate_drive_archive_cache(path=None) -> None:
+    """Clear cached Google Drive archive stat results (all entries or a specific path)."""
+    with _DRIVE_ARCHIVE_CACHE_LOCK:
+        if path is None:
+            _DRIVE_ARCHIVE_CACHE.clear()
+            return
+        prefix = str(path)
+        stale = [key for key in _DRIVE_ARCHIVE_CACHE if key[0] == prefix]
+        for key in stale:
+            _DRIVE_ARCHIVE_CACHE.pop(key, None)
+
+
+def _drive_archive_file_info(drive_path, file_spec, ttl: float | None = None) -> tuple[bool, int]:
+    expected = int(file_spec.get("size") or 0)
+    cache_key = (str(drive_path), expected)
+    effective_ttl = _DRIVE_ARCHIVE_CACHE_TTL if ttl is None else float(ttl)
+    now = time.monotonic()
+    if effective_ttl > 0:
+        with _DRIVE_ARCHIVE_CACHE_LOCK:
+            entry = _DRIVE_ARCHIVE_CACHE.get(cache_key)
+            if entry is not None and entry[0] > now:
+                return entry[1]
+
+    drive_ok = False
+    actual = 0
+    try:
+        st = drive_path.stat()
+        mode = getattr(st, "st_mode", None)
+        is_reg = _stat.S_ISREG(mode) if mode is not None else drive_path.is_file()
+        if is_reg and st.st_size > 0:
+            actual = int(st.st_size)
+            drive_ok = expected <= 0 or actual == expected
+    except OSError:
+        drive_ok = False
+        actual = 0
+
+    result = (drive_ok, actual if drive_ok else 0)
+    if effective_ttl > 0:
+        with _DRIVE_ARCHIVE_CACHE_LOCK:
+            _DRIVE_ARCHIVE_CACHE[cache_key] = (time.monotonic() + effective_ttl, result)
+    return result
+
+
 def _group_storage_info(group, drive_dir):
     item = _ctx.CATALOG[group]
     local_ready = _ctx._group_files_verified(group)
@@ -226,14 +277,11 @@ def _group_storage_info(group, drive_dir):
             local_path = _ctx.MODELS / file_spec["dir"] / file_spec["name"]
             local_ok = _ctx._model_verified(local_path, file_spec)
             drive_path = drive_dir / file_spec["dir"] / file_spec["name"]
-            drive_ok = drive_path.is_file() and _file_size_matches(drive_path, file_spec)
+            drive_ok, drive_size = _drive_archive_file_info(drive_path, file_spec)
             if not drive_ok:
                 all_on_drive = False
             elif not local_ok:
-                try:
-                    bytes_to_stage += drive_path.stat().st_size
-                except OSError:
-                    bytes_to_stage += int(file_spec.get("size") or 0)
+                bytes_to_stage += drive_size if drive_size > 0 else int(file_spec.get("size") or 0)
         drive_cached = all_on_drive
 
     if local_ready:
@@ -416,5 +464,6 @@ def clear_rebuildable_storage():
         _ctx._state.clear()
         _ctx._active_progress.clear()
         _ctx._last_console_progress.clear()
+    invalidate_drive_archive_cache()
     return {"removed": removed, "freed_bytes": freed,
             "preserved_user_data": True, "preserved_flex_settings": True}

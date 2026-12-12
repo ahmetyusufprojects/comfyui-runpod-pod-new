@@ -241,8 +241,10 @@ def cancel(group):
             process = _ctx._active_process
         else:
             _ctx._state[group] = ("cancelled", "Sıradan çıkarıldı.")
+            _ctx.invalidate_drive_archive_cache()
             return
     _ctx._stop_process(process)
+    _ctx.invalidate_drive_archive_cache()
 
 
 def pause(group):
@@ -303,6 +305,7 @@ def remove(group):
                 if (file.get("source") or "hf") == "hf":
                     (_ctx.MODELS / ".incoming" / file["path"]).unlink(missing_ok=True)
         _ctx._state[group] = ("idle", "")
+    _ctx.invalidate_drive_archive_cache()
 
 
 def _progress(group, stage, *, name=None, downloaded=None, total=None, rate=None):
