@@ -275,7 +275,8 @@ def _drive_aria2_download(
     runtime_root = _runtime_root()
     runtime_root.mkdir(parents=True, exist_ok=True)
     cmd = [
-        aria2c_bin, "-x", "4", "-s", "4", "-k", "16M",
+        aria2c_bin, "-x", "16", "-s", "16", "-k", "8M",
+        "--min-split-size=8M", "--file-allocation=none",
         "--continue=true", "--max-tries=6", "--retry-wait=5",
         "--auto-file-renaming=false", "--allow-overwrite=true",
         "--console-log-level=warn", "--summary-interval=0",
@@ -912,11 +913,13 @@ def _aria2c_download(
     cmd = [
         aria2c_bin,
         "-x",
-        "4",
+        "16",
         "-s",
-        "4",
+        "16",
         "-k",
-        "16M",
+        "8M",
+        "--min-split-size=8M",
+        "--file-allocation=none",
         "--continue=true",
         "--max-tries=6",
         "--retry-wait=5",
@@ -1159,7 +1162,7 @@ except HfHubHTTPError as e:
         else:
             modes = ["aria2c", "http"] if aria2_available else ["http"]
     else:
-        modes = ["xet", "aria2c", "http"] if aria2_available else ["xet", "http"]
+        modes = ["aria2c", "xet", "http"] if aria2_available else ["xet", "http"]
 
     try:
         for mode in modes:

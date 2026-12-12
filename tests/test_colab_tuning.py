@@ -388,7 +388,20 @@ def test_downloads_aria2c_fallback_backoff_and_colab_token_errors(monkeypatch, t
     )
 
     assert commands[0][0] == "/usr/bin/aria2c"
-    for flag in ("-x", "4", "-s", "4", "-k", "16M", "--continue=true", "--max-tries=6", "--retry-wait=5", "--auto-file-renaming=false"):
+    for flag in (
+        "-x",
+        "16",
+        "-s",
+        "16",
+        "-k",
+        "8M",
+        "--min-split-size=8M",
+        "--file-allocation=none",
+        "--continue=true",
+        "--max-tries=6",
+        "--retry-wait=5",
+        "--auto-file-renaming=false",
+    ):
         assert flag in commands[0]
     assert "Authorization: Bearer secret-civitai" in commands[0]
     assert sleeps == [5, 15, 30]
@@ -428,7 +441,7 @@ def test_downloads_aria2c_fallback_backoff_and_colab_token_errors(monkeypatch, t
     else:
         raise AssertionError("Expected RuntimeError for HF 403")
 
-    # 4. HF fallback via aria2c succeeds with HF_TOKEN header when Xet fails
+    # 4. Colab HF prioritizes aria2c (16 streams) first with HF_TOKEN header
     monkeypatch.delenv("HF_HUB_DISABLE_XET", raising=False)
     monkeypatch.setenv("HF_TOKEN", "hf_test_token")
     monkeypatch.setattr(downloads.shutil, "which", lambda name: "/usr/bin/aria2c" if name == "aria2c" else None)
@@ -450,23 +463,7 @@ def test_downloads_aria2c_fallback_backoff_and_colab_token_errors(monkeypatch, t
                     return 0
 
             return OkAria2()
-
-        class StdinXetFail:
-            def write(self, _d):
-                pass
-
-            def close(self):
-                pass
-
-        class ProcXetFail:
-            pid = 1235
-            returncode = 1
-            stdin = StdinXetFail()
-
-            def poll(self):
-                return 1
-
-        return ProcXetFail()
+        raise AssertionError(f"Expected aria2c first on Colab, got {cmd}")
 
     monkeypatch.setattr(ctx.subprocess, "Popen", fake_hf_with_aria2)
     downloads._model(
@@ -482,11 +479,125 @@ def test_downloads_aria2c_fallback_backoff_and_colab_token_errors(monkeypatch, t
         threading.Event(),
         "zimage",
     )
-    assert len(hf_commands) == 2
-    assert hf_commands[1][0] == "/usr/bin/aria2c"
-    assert "Authorization: Bearer hf_test_token" in hf_commands[1]
+    assert len(hf_commands) == 1
+    assert hf_commands[0][0] == "/usr/bin/aria2c"
+    for flag in ("-x", "16", "-s", "16", "-k", "8M", "--min-split-size=8M", "--file-allocation=none"):
+        assert flag in hf_commands[0]
+    assert "Authorization: Bearer hf_test_token" in hf_commands[0]
     assert (drive / "models" / "diffusion_models" / "weights.safetensors").read_bytes() == hf_payload
     assert not (runtime / ".download-stage" / "weights.safetensors.part").exists()
+
+    # 5. Colab HF falls back from aria2c -> xet -> http on failure and preserves 401/403 token error
+    fallback_commands: list[tuple[str, str | None]] = []
+
+    def fake_hf_aria2_then_xet_then_http(cmd, stdin=None, stdout=None, stderr=None, cwd=None, start_new_session=True, env=None):
+        if cmd[0] == "/usr/bin/aria2c":
+            fallback_commands.append(("aria2c", None))
+
+            class FailAria2:
+                returncode = 22
+
+                def poll(self):
+                    return 22
+
+            return FailAria2()
+
+        disable_xet = (env or {}).get("HF_HUB_DISABLE_XET")
+        mode_tag = "http" if disable_xet == "1" else "xet"
+        fallback_commands.append((mode_tag, disable_xet))
+
+        class StdinMode:
+            def write(self, _d):
+                pass
+
+            def close(self):
+                pass
+
+        rc = 1 if mode_tag == "xet" else 42
+
+        class ProcMode:
+            pid = 1236
+            returncode = rc
+            stdin = StdinMode()
+
+            def poll(self):
+                return rc
+
+        return ProcMode()
+
+    monkeypatch.setattr(ctx.subprocess, "Popen", fake_hf_aria2_then_xet_then_http)
+    try:
+        downloads._model(
+            {
+                "repo": "black-forest-labs/gated2",
+                "revision": "main",
+                "path": "gated.safetensors",
+                "dir": "diffusion_models",
+                "name": "gated.safetensors",
+            },
+            threading.Event(),
+            "flux3",
+        )
+    except RuntimeError as exc:
+        assert "Colab Secrets (🔑) bölümüne HF_TOKEN ekleyin" in str(exc)
+    else:
+        raise AssertionError("Expected RuntimeError after aria2c -> xet -> http 403 fallback")
+    assert [tag for tag, _ in fallback_commands] == ["aria2c", "xet", "http"]
+
+    # 6. Non-Colab download order remains unchanged (xet -> http, never aria2c)
+    monkeypatch.delenv("WEBUI_COLAB", raising=False)
+    monkeypatch.setattr(downloads.shutil, "which", lambda name: "/usr/bin/aria2c" if name == "aria2c" else None)
+    non_colab_modes: list[str] = []
+    non_colab_payload = b"non-colab-http-weights"
+    non_colab_sha = hashlib.sha256(non_colab_payload).hexdigest()
+
+    def fake_non_colab(cmd, stdin=None, stdout=None, stderr=None, cwd=None, start_new_session=True, env=None):
+        assert cmd[0] != "/usr/bin/aria2c"
+        mode_tag = "http" if (env or {}).get("HF_HUB_DISABLE_XET") == "1" else "xet"
+        non_colab_modes.append(mode_tag)
+
+        class StdinNonColab:
+            def __init__(self):
+                self.buf = b""
+
+            def write(self, d):
+                self.buf += d
+
+            def close(self):
+                if mode_tag == "http":
+                    req = json.loads(self.buf.decode("utf-8"))
+                    out_file = Path(req["local_dir"]) / req["path"]
+                    out_file.parent.mkdir(parents=True, exist_ok=True)
+                    out_file.write_bytes(non_colab_payload)
+
+        rc = 1 if mode_tag == "xet" else 0
+
+        class ProcNonColab:
+            pid = 1237
+            returncode = rc
+            stdin = StdinNonColab()
+
+            def poll(self):
+                return rc
+
+        return ProcNonColab()
+
+    monkeypatch.setattr(ctx.subprocess, "Popen", fake_non_colab)
+    downloads._model(
+        {
+            "repo": "example/noncolab",
+            "revision": "main",
+            "path": "nc.safetensors",
+            "dir": "diffusion_models",
+            "name": "nc.safetensors",
+            "size": len(non_colab_payload),
+            "sha256": non_colab_sha,
+        },
+        threading.Event(),
+        "zimage",
+    )
+    assert non_colab_modes == ["xet", "http"]
+    assert (drive / "models" / "diffusion_models" / "nc.safetensors").read_bytes() == non_colab_payload
 
 
 def test_storage_status_colab_drive_manual_and_platform(monkeypatch, tmp_path):

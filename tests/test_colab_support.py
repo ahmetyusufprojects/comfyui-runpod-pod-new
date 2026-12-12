@@ -419,6 +419,8 @@ def test_ensure_venv_uses_uv_python_312_and_reuses_stamped_venv(monkeypatch, tmp
         str(venv_dir / "bin" / "python"),
         "--no-cache",
     ]
+    assert "hf-xet>=1.1.0,<2" in launch.PINNED_VENV_PACKAGES
+    assert "hf-xet>=1.1.0,<2" in commands[1]
 
     # Second call should reuse the stamped venv without invoking uv again.
     commands.clear()

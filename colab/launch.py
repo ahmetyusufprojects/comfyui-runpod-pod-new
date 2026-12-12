@@ -36,6 +36,7 @@ CLOUDFLARED_BIN = Path(os.environ.get("CLOUDFLARED_BIN", "/opt/bin/cloudflared")
 PINNED_VENV_PACKAGES = (
     "Pillow==12.2.0",
     "huggingface-hub==0.36.2",
+    "hf-xet>=1.1.0,<2",
     "uv==0.13.7",
     "psutil==7.0.0",
     "boto3==1.44.3",
