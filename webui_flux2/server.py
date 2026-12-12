@@ -60,6 +60,7 @@ from services import user_content as _user_content
 from services import media_enhancement as _media_enhancement
 from services import job_queue as _job_queue
 from services import generation as _generation
+from runtime_env import is_colab_mode, platform_name
 from enhancement_graphs import (IMAGE_PRESETS, VIDEO_PRESETS, build_image_enhancement,
                                 build_video_enhancement,
                                 build_seedvr2_video_enhancement,
@@ -265,7 +266,10 @@ def _app_update_worker():
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-        (app_update.ROOT / 'apply.json').write_text(json.dumps({"commit": commit}), encoding='utf-8')
+        if is_colab_mode():
+            app_update.write_colab_restart_marker(action="update")
+        else:
+            (app_update.ROOT / 'apply.json').write_text(json.dumps({"commit": commit}), encoding='utf-8')
         os.kill(os.getpid(), signal.SIGTERM)
     except Exception as exc:
         _kapatma_istegi.clear()
@@ -2106,12 +2110,78 @@ _duzgun_kapat_kilit = threading.Lock()
 _duzgun_kapatildi = False
 _kapatma_istegi = threading.Event()
 _kapatma_istek_kilit = threading.Lock()
+_last_drive_sync = None
+_drive_sync_lock = threading.Lock()
+_drive_sync_thread = None
+
+
+def _hardware_summary_safe():
+    if not RUNPOD_MODE:
+        return None
+    try:
+        from pod_setup_modules.hardware import get_hardware_summary
+        return get_hardware_summary(
+            runtime_root=os.environ.get("POD_RUNTIME_ROOT", "/opt/runtime"),
+            drive_path=os.environ.get("POD_VOLUME_MOUNT", "/workspace"),
+        )
+    except Exception:
+        return None
+
+
+def _colab_sync_interval_sec():
+    raw = (os.environ.get("COLAB_SYNC_INTERVAL_SEC") or "300").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return 300
+    return max(0, value)
+
+
+def _record_drive_sync():
+    global _last_drive_sync
+    if RUNPOD_MODE and getattr(pod_setup, "_flex", None) is not None:
+        _last_drive_sync = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _colab_drive_sync_loop(interval_sec):
+    while not _kapatma_istegi.wait(interval_sec):
+        try:
+            if getattr(pod_setup, "_flex", None) is not None:
+                pod_setup.checkpoint()
+                _record_drive_sync()
+        except Exception:
+            pass
+
+
+def _start_colab_drive_sync_thread():
+    global _drive_sync_thread
+    if not is_colab_mode() or getattr(pod_setup, "_flex", None) is None:
+        return None
+    interval = _colab_sync_interval_sec()
+    if interval <= 0:
+        return None
+    with _drive_sync_lock:
+        if _drive_sync_thread is not None and _drive_sync_thread.is_alive():
+            return _drive_sync_thread
+        thread = threading.Thread(
+            target=_colab_drive_sync_loop,
+            args=(interval,),
+            name="colab-drive-sync",
+            daemon=True,
+        )
+        thread.start()
+        _drive_sync_thread = thread
+        return thread
 
 
 def _main_health_state():
     kapaniyor = _kapatma_istegi.is_set()
     hazir = not kapaniyor and (not RUNPOD_MODE or pod_setup.is_ready())
-    return (503 if kapaniyor else 200), {"pid": os.getpid(), "hazir": hazir}
+    payload = {"pid": os.getpid(), "hazir": hazir, "platform": platform_name()}
+    if RUNPOD_MODE:
+        payload["hardware"] = _hardware_summary_safe()
+        payload["last_drive_sync"] = _last_drive_sync
+    return (503 if kapaniyor else 200), payload
 
 
 def _setup_health_state():
@@ -2121,6 +2191,9 @@ def _setup_health_state():
                  "hata": bool(_startup_error),
                  "parolasiz": (RUNPOD_MODE
                                and os.environ.get("WEBUI_SETUP_PASSWORDLESS") == "1"),
+                 "platform": platform_name(),
+                 "hardware": _hardware_summary_safe(),
+                 "last_drive_sync": _last_drive_sync,
                  **storage}
 
 
@@ -2246,8 +2319,10 @@ def _runpod_prepare():
     global _startup_error
     try:
         pod_setup.prepare_data(DATA_ROOT, _auth_store)
+        _record_drive_sync()
         kasa.kalici_kopya = pod_setup.checkpoint
         _auth_store.kalici_kopya = pod_setup.checkpoint
+        _start_colab_drive_sync_thread()
         _maybe_start_restored_comfy()
     except Exception as exc:
         _startup_error = type(exc).__name__

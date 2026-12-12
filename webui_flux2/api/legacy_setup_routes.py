@@ -150,8 +150,12 @@ def handle_setup_get(self, parsed, runtime):
             return
         try:
             state = runtime.r2_backups.status()
-            state.update(runtime.r2_backups.list_backups())
-            state['error'] = ''
+            if state.get('enabled', True):
+                state.update(runtime.r2_backups.list_backups())
+                state['error'] = ''
+            else:
+                state.setdefault('backups', [])
+                state.setdefault('error', '')
         except runtime.r2_backups.R2Error as exc:
             configured = bool(runtime.os.environ.get('R2_ENDPOINT') or runtime.os.environ.get('R2_ACCOUNT_ID')) and bool(runtime.os.environ.get('R2_ACCESS_KEY_ID')) and bool(runtime.os.environ.get('R2_SECRET_ACCESS_KEY'))
             state = {'configured': configured, 'connected': False, 'bucket': runtime.os.environ.get('R2_BUCKET', 'moody-webui-backups'), 'backups': [], 'error': str(exc)[:240]}
@@ -257,7 +261,13 @@ def handle_setup_get(self, parsed, runtime):
     if parsed.path == '/api/pod-kurulum':
         if not self._setup_yetkili():
             return
-        self._send(200, runtime.json.dumps(runtime.pod_setup.status(), ensure_ascii=False))
+        payload = dict(runtime.pod_setup.status())
+        if hasattr(runtime, 'platform_name'):
+            payload.setdefault('platform', runtime.platform_name())
+        if hasattr(runtime, '_hardware_summary_safe'):
+            payload.setdefault('hardware', runtime._hardware_summary_safe())
+        payload.setdefault('last_drive_sync', getattr(runtime, '_last_drive_sync', None))
+        self._send(200, runtime.json.dumps(payload, ensure_ascii=False))
         return
     if parsed.path == '/api/app-update':
         if not self._setup_yetkili():
@@ -782,7 +792,7 @@ def handle_setup_post(self, parsed, runtime):
     if parsed.path == '/api/app-update':
         if not self._setup_yetkili():
             return
-        if runtime.os.environ.get('WEBUI_UPDATE_SUPERVISOR') != '1':
+        if runtime.os.environ.get('WEBUI_UPDATE_SUPERVISOR') != '1' and not runtime.is_colab_mode():
             self._send(409, '{"hata":"Bu imaj güncelleme başlatıcısını içermiyor; yeni Pod açın."}')
             return
         if not runtime._app_update_lock.acquire(blocking=False):

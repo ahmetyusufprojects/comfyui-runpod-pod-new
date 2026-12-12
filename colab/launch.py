@@ -5,6 +5,7 @@ from __future__ import annotations
 import getpass
 import hashlib
 import html
+import json
 import os
 import re
 import shutil
@@ -123,8 +124,69 @@ def _system_cache():
     return system_cache
 
 
+def _hardware():
+    webui_str = str(WEBUI_DIR)
+    if webui_str not in sys.path:
+        sys.path.insert(0, webui_str)
+    from pod_setup_modules import hardware
+
+    return hardware
+
+
+def resolve_drive_volume_mount(
+    environ: dict[str, str] | None = None,
+    *,
+    mydrive_path: Path = Path("/content/drive/MyDrive"),
+) -> Path:
+    """Resolve active Google Drive directory, reusing legacy MoodyWebUI when appropriate."""
+    env = environ if environ is not None else os.environ
+    colab_dir = (env.get("COLAB_DRIVE_DIR") or "").strip()
+    if colab_dir and colab_dir.lower() != "auto":
+        candidate = Path(colab_dir)
+        return candidate if candidate.is_absolute() else (mydrive_path / candidate)
+
+    explicit_mount = (env.get("POD_VOLUME_MOUNT") or "").strip()
+    if explicit_mount:
+        return Path(explicit_mount)
+
+    colab_default = mydrive_path / "MoodyWebUI_Colab"
+    if colab_default.exists():
+        return colab_default
+
+    legacy_default = mydrive_path / "MoodyWebUI"
+    if legacy_default.is_dir() and any(
+        (legacy_default / sub).exists() for sub in ("models", "backups", "flex")
+    ):
+        print(
+            f"[colab] Mevcut Google Drive dizini bulundu ve yeniden kullanılıyor: {legacy_default}",
+            flush=True,
+        )
+        return legacy_default
+
+    return colab_default
+
+
+def format_hardware_banner(profile: object, volume_mount: Path) -> str:
+    """Format a concise one-line hardware banner for Colab startup logs."""
+    tier = str(getattr(profile, "tier", "cpu") or "cpu").upper()
+    gpu_name = str(getattr(profile, "gpu_name", "") or "")
+    vram_total_mb = int(getattr(profile, "vram_total_mb", 0) or 0)
+    ram_total_mb = int(getattr(profile, "ram_total_mb", 0) or 0)
+    ssd_free_mb = int(getattr(profile, "ssd_free_mb", 0) or 0)
+    if tier == "CPU" or not gpu_name:
+        gpu_part = "CPU"
+    else:
+        gpu_part = f"{tier} ({gpu_name}) | VRAM {vram_total_mb / 1024:.1f} GB"
+    return (
+        f"[colab] Donanım: {gpu_part} | "
+        f"RAM {ram_total_mb / 1024:.1f} GB | "
+        f"SSD boş {ssd_free_mb / 1024:.1f} GB | "
+        f"Drive: {volume_mount}"
+    )
+
+
 def ensure_system_packages() -> None:
-    """Install missing apt packages (gnupg, ffmpeg, zstd)."""
+    """Install missing apt packages (gnupg, ffmpeg, zstd, aria2)."""
     missing = []
     if shutil.which("gpg") is None:
         missing.append("gnupg")
@@ -132,6 +194,8 @@ def ensure_system_packages() -> None:
         missing.append("ffmpeg")
     if shutil.which("zstd") is None:
         missing.append("zstd")
+    if shutil.which("aria2c") is None:
+        missing.append("aria2")
     if not missing:
         return
     print(f"[colab] Eksik sistem paketleri kuruluyor: {', '.join(missing)}", flush=True)
@@ -526,8 +590,9 @@ def _read_colab_secret(name: str) -> str:
         return ""
 
 
-def _can_prompt_interactively() -> bool:
-    if os.environ.get("COLAB_NONINTERACTIVE") == "1":
+def _can_prompt_interactively(environ: dict[str, str] | None = None) -> bool:
+    env = environ if environ is not None else os.environ
+    if (env.get("COLAB_NONINTERACTIVE") or "").strip() == "1":
         return False
     return (
         "google.colab" in sys.modules
@@ -537,7 +602,7 @@ def _can_prompt_interactively() -> bool:
 
 
 def resolve_secrets(environ: dict[str, str] | None = None) -> dict[str, str]:
-    """Load secrets from env or Colab Secrets and configure ephemeral fallback."""
+    """Load secrets from env or Colab Secrets and configure non-blocking Drive persistence."""
     env = environ if environ is not None else os.environ
     for name in ("POD_FLEX_ENCRYPTION_KEY", "HF_TOKEN", "CIVITAI_TOKEN"):
         if not env.get(name):
@@ -545,8 +610,9 @@ def resolve_secrets(environ: dict[str, str] | None = None) -> dict[str, str]:
             if secret:
                 env[name] = secret
 
+    volume_mount = resolve_drive_volume_mount(env)
+    has_snapshots = False
     if not env.get("POD_FLEX_ENCRYPTION_KEY"):
-        volume_mount = Path(env.get("POD_VOLUME_MOUNT", "/content/drive/MyDrive/MoodyWebUI"))
         flex_prefix = (env.get("POD_FLEX_PREFIX") or "flex").strip() or "flex"
         flex_dir = volume_mount / flex_prefix
         try:
@@ -562,7 +628,14 @@ def resolve_secrets(environ: dict[str, str] | None = None) -> dict[str, str]:
                 flush=True,
             )
 
-    if not env.get("POD_FLEX_ENCRYPTION_KEY") and _can_prompt_interactively():
+    noninteractive = (env.get("COLAB_NONINTERACTIVE") or "").strip() == "1"
+    prompt_requested = _is_truthy(env.get("COLAB_PROMPT_FLEX_KEY"))
+    if (
+        not env.get("POD_FLEX_ENCRYPTION_KEY")
+        and not noninteractive
+        and (has_snapshots or prompt_requested)
+        and _can_prompt_interactively(env)
+    ):
         try:
             entered = getpass.getpass(
                 "Flex şifreleme anahtarı (boş bırakılırsa geçici oturum açılır): "
@@ -577,8 +650,7 @@ def resolve_secrets(environ: dict[str, str] | None = None) -> dict[str, str]:
     else:
         env["POD_ALLOW_EPHEMERAL_DATA"] = "1"
         print(
-            "UYARI: POD_FLEX_ENCRYPTION_KEY ayarlanmadı; kasa ve kullanıcı verileri "
-            "geçici container diskinde tutulacak (Colab oturumu kapanınca silinir).",
+            f"[colab] Google Drive yedekleri ve Drive modelleri etkin ({volume_mount}).",
             flush=True,
         )
     return env
@@ -1127,7 +1199,7 @@ def build_server_env(
     """Assemble the exact runtime environment expected by server.py in Colab."""
     env = dict(base_env if base_env is not None else os.environ)
     runtime_root = env.get("POD_RUNTIME_ROOT", "/opt/runtime")
-    volume_mount = env.get("POD_VOLUME_MOUNT", "/content/drive/MyDrive/MoodyWebUI")
+    volume_mount = str(resolve_drive_volume_mount(env))
 
     defaults = {
         "WEBUI_SETUP_PASSWORDLESS": "1",
@@ -1154,6 +1226,7 @@ def build_server_env(
 
     env.update(
         {
+            "WEBUI_COLAB": "1",
             "WEBUI_RUNPOD": "1",
             "WEBUI_ASGI": "1",
             "PYTHONUNBUFFERED": "1",
@@ -1182,6 +1255,57 @@ def build_server_env(
     return env
 
 
+def consume_restart_marker(
+    restart_file: Path,
+    *,
+    volume_mount: Path,
+    repo_root: Path = REPO_ROOT,
+) -> bool:
+    """Process colab-restart.json if present; return True if server.py should relaunch."""
+    if not restart_file.is_file():
+        return False
+    try:
+        raw = restart_file.read_text(encoding="utf-8")
+        info = json.loads(raw) if raw.strip() else {}
+    except (OSError, ValueError) as exc:
+        print(f"[colab] Yeniden başlatma işareti okunamadı ({exc}); sunucu durduruluyor.", flush=True)
+        return False
+    finally:
+        try:
+            restart_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if not isinstance(info, dict):
+        info = {}
+
+    action = str(info.get("action") or "restart").strip().lower()
+    wants_update = action == "update" or bool(info.get("update")) or bool(info.get("git_pull"))
+    branch = str(info.get("branch") or os.environ.get("COLAB_BRANCH") or "colab").strip() or "colab"
+
+    if wants_update:
+        print(f"[colab] Uygulama güncelleniyor (git pull --ff-only origin {branch})...", flush=True)
+        try:
+            _run_checked(
+                ["git", "-C", str(repo_root), "pull", "--ff-only", "origin", branch],
+                label="git pull",
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(
+                f"[colab] UYARI: git pull başarısız ({exc}); mevcut sürümle yeniden başlatılıyor.",
+                flush=True,
+            )
+        try:
+            ensure_frontend_dist(volume_mount)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"[colab] UYARI: Frontend derlenemedi ({exc}).", flush=True)
+    elif info.get("rebuild_frontend"):
+        ensure_frontend_dist(volume_mount)
+
+    print("[colab] WebUI sunucusu yeniden başlatılıyor (tünel korunuyor)...", flush=True)
+    return True
+
+
 def _shutdown_gracefully(server_proc: subprocess.Popen | None, tunnels: list[subprocess.Popen]) -> None:
     if server_proc is not None and server_proc.poll() is None:
         print("[colab] WebUI güvenli biçimde kapatılıyor (kasalar Drive'a mühürleniyor)...", flush=True)
@@ -1196,9 +1320,16 @@ def _shutdown_gracefully(server_proc: subprocess.Popen | None, tunnels: list[sub
             pass
     for tunnel in tunnels:
         _stop_process(tunnel, timeout=5)
+    sync_fn = getattr(os, "sync", None)
+    if callable(sync_fn):
+        try:
+            sync_fn()
+        except OSError:
+            pass
 
 
 def main() -> int:
+    os.environ["WEBUI_COLAB"] = "1"
     if not verify_drive_mounted():
         print(
             "HATA: Google Drive (/content/drive/MyDrive) bağlı değil! "
@@ -1208,7 +1339,8 @@ def main() -> int:
         )
         return 1
 
-    volume_mount = Path(os.environ.get("POD_VOLUME_MOUNT", "/content/drive/MyDrive/MoodyWebUI"))
+    volume_mount = resolve_drive_volume_mount()
+    os.environ["POD_VOLUME_MOUNT"] = str(volume_mount)
     volume_mount.mkdir(parents=True, exist_ok=True)
     backup_prefix = (os.environ.get("POD_BACKUP_PREFIX") or "backups").strip() or "backups"
     (volume_mount / backup_prefix).mkdir(parents=True, exist_ok=True)
@@ -1230,6 +1362,9 @@ def main() -> int:
     except OSError:
         pass
 
+    hw_profile = _hardware().detect_hardware(runtime_root=runtime_root, drive_path=volume_mount)
+    print(format_hardware_banner(hw_profile, volume_mount), flush=True)
+
     restore_runtime_layers(system_cache_dir, runtime_root)
     setup_models_symlink(runtime_root / "ComfyUI", volume_mount)
     resolve_secrets()
@@ -1237,6 +1372,8 @@ def main() -> int:
     tunnels: list[subprocess.Popen] = []
     server_proc: subprocess.Popen | None = None
     stop_requested = threading.Event()
+    restart_file = runtime_root / "colab-restart.json"
+    restart_file.unlink(missing_ok=True)
 
     def on_sigterm(_signum: int, _frame: object) -> None:
         stop_requested.set()
@@ -1285,6 +1422,23 @@ def main() -> int:
         active_tunnels = list(endpoints.tunnels)
         while not stop_requested.is_set():
             if server_proc.poll() is not None:
+                if consume_restart_marker(restart_file, volume_mount=volume_mount):
+                    server_env = build_server_env(
+                        uv_bin=venv_uv,
+                        allowed_origins=endpoints.allowed_origins,
+                    )
+                    server_proc = subprocess.Popen(
+                        [str(venv_python), str(WEBUI_DIR / "server.py")],
+                        cwd=str(WEBUI_DIR),
+                        env=server_env,
+                    )
+                    _wait_for_health(
+                        server_proc,
+                        ("http://127.0.0.1:8192/api/setup-state", "http://127.0.0.1:8189/api/sunucu-hazir"),
+                        timeout_sec=120,
+                    )
+                    print("[colab] WebUI sunucusu yeniden hazır.", flush=True)
+                    continue
                 print(f"[colab] WebUI sunucusu kapandı (kod: {server_proc.returncode}).", flush=True)
                 return int(server_proc.returncode or 0)
             for item in list(active_tunnels):

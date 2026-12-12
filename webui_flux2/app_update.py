@@ -6,9 +6,15 @@ import os
 import py_compile
 import re
 import shutil
+import subprocess
 import tarfile
 import urllib.request
 from pathlib import Path
+
+try:
+    from runtime_env import is_colab_mode
+except ImportError:
+    from .runtime_env import is_colab_mode
 
 ROOT = Path(os.environ.get('POD_RUNTIME_ROOT', '/opt/runtime')) / 'app-update'
 REPO = 'ahmetyusufprojects/comfyui-runpod-pod'
@@ -16,8 +22,70 @@ BRANCH = 'runpod%2Fgallery-first'
 CHANNELS = ('stable', 'beta')
 _CHANNEL_CACHE = None
 
+def colab_branch():
+    """Return the configured git branch name for Colab updates."""
+    return (os.environ.get('COLAB_BRANCH') or 'colab').strip() or 'colab'
+
+
+def _repo_root():
+    return Path(__file__).resolve().parent.parent
+
+
+def check_colab_update(repo_root=None, branch=None):
+    """Fetch origin/<branch> and compare local HEAD against remote commit."""
+    root = Path(repo_root) if repo_root is not None else _repo_root()
+    target_branch = (branch or colab_branch()).strip() or 'colab'
+    fetch = subprocess.run(
+        ['git', '-C', str(root), 'fetch', '--quiet', 'origin', target_branch],
+        text=True, capture_output=True, timeout=45,
+    )
+    if fetch.returncode != 0:
+        detail = (fetch.stderr or fetch.stdout or '').strip()[:200]
+        raise RuntimeError(f'Git güncelleme kontrolü başarısız: {detail or "origin erişilemedi"}')
+    local = subprocess.run(
+        ['git', '-C', str(root), 'rev-parse', 'HEAD'],
+        text=True, capture_output=True, timeout=15,
+    )
+    remote = subprocess.run(
+        ['git', '-C', str(root), 'rev-parse', f'origin/{target_branch}'],
+        text=True, capture_output=True, timeout=15,
+    )
+    if local.returncode != 0 or remote.returncode != 0:
+        raise RuntimeError('Git sürüm bilgisi okunamadı.')
+    local_commit = local.stdout.strip()
+    remote_commit = remote.stdout.strip()
+    return {
+        'branch': target_branch,
+        'current_commit': local_commit,
+        'remote_commit': remote_commit,
+        'update_available': bool(local_commit and remote_commit and local_commit != remote_commit),
+    }
+
+
+def write_colab_restart_marker(*, action='update', branch=None, runtime_root=None, rebuild_frontend=False):
+    """Write <POD_RUNTIME_ROOT>/colab-restart.json for colab/launch.py supervision."""
+    root = Path(runtime_root) if runtime_root is not None else Path(os.environ.get('POD_RUNTIME_ROOT', '/opt/runtime'))
+    root.mkdir(parents=True, exist_ok=True)
+    target_branch = (branch or colab_branch()).strip() or 'colab'
+    normalized_action = str(action or 'restart').strip().lower()
+    wants_update = normalized_action == 'update'
+    payload = {
+        'action': 'update' if wants_update else 'restart',
+        'branch': target_branch,
+        'update': wants_update,
+        'git_pull': wants_update,
+    }
+    if rebuild_frontend:
+        payload['rebuild_frontend'] = True
+    marker = root / 'colab-restart.json'
+    marker.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+    return marker
+
+
 def image_channel():
-    """Return the update channel selected by the RunPod template."""
+    """Return the update channel selected by the RunPod template or Colab branch."""
+    if is_colab_mode():
+        return colab_branch()
     global _CHANNEL_CACHE
     configured = os.environ.get('WEBUI_IMAGE_CHANNEL')
     if configured:
@@ -91,6 +159,9 @@ def _fetch(url, limit):
     return data
 
 def prepare(channel=None):
+    if is_colab_mode():
+        info = check_colab_update(branch=channel)
+        return info['remote_commit']
     channel = channel or image_channel()
     if channel not in CHANNELS:
         raise RuntimeError('İmaj kanalı stable veya beta olmalı.')

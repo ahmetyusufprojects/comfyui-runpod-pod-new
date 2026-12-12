@@ -5,6 +5,16 @@ Shared runtime state and public compatibility API live in pod_setup.
 
 import pod_setup as _ctx
 
+try:
+    from runtime_env import is_colab_mode
+except ImportError:
+    from ..runtime_env import is_colab_mode
+
+try:
+    from pod_setup_modules.hardware import detect_hardware
+except ImportError:
+    from .hardware import detect_hardware
+
 class DownloadCancelled(RuntimeError):
     pass
 
@@ -544,8 +554,8 @@ def _install_comfy(cancel):
     if env.exists():
         _ctx.shutil.rmtree(env)
     uv = _ctx.os.environ.get("UV_BIN", "uv")
-    _ctx._command([uv, "venv", "--python", _ctx.sys.executable, str(env)],
-             "ComfyUI Python ortamı", cancel=cancel)
+    venv_cmd = [uv, "venv", "--python", _ctx.sys.executable, str(env)]
+    _ctx._command(venv_cmd, "ComfyUI Python ortamı", cancel=cancel)
     pip = [uv, "pip", "install", "--python", str(env / "bin/python")]
     before = _ctx.time.monotonic()
     try:
@@ -585,6 +595,33 @@ def _gpu_memory():
 
 def _launch_comfy():
     if _ctx._comfy_process is not None and _ctx._comfy_process.poll() is None:
+        return
+    if is_colab_mode():
+        profile = detect_hardware()
+        if profile.tier == "cpu":
+            raise RuntimeError(
+                "GPU çalışma zamanı seçili değil: Colab menüsünden Çalışma Zamanı -> "
+                "Çalışma zamanı türünü değiştir -> T4/L4/A100 GPU seçin."
+            )
+        args = []
+        if profile.comfy_vram_flag:
+            args.append(profile.comfy_vram_flag)
+        if profile.comfy_extra_args:
+            args.extend(profile.comfy_extra_args)
+        if _ctx.os.environ.get("POD_COMFY_FP16_ACCUMULATION") == "1":
+            args += ["--fast", "fp16_accumulation"]
+        env = _ctx.os.environ.copy()
+        if not env.get("PYTORCH_CUDA_ALLOC_CONF"):
+            env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        print(
+            f"[pod-setup] ComfyUI ({profile.tier}): {profile.vram_total_mb} MiB VRAM, {' '.join(args)}",
+            flush=True,
+        )
+        with (_ctx.ROOT / "comfyui.log").open("ab") as log:
+            _ctx._comfy_process = _ctx.subprocess.Popen(
+                [str(_ctx.ROOT / "comfy-venv/bin/python"), str(_ctx.COMFY / "main.py"),
+                 "--listen", "127.0.0.1", "--port", "8188", *args],
+                cwd=_ctx.COMFY, env=env, stdout=log, stderr=_ctx.subprocess.STDOUT)
         return
     vram = _ctx._gpu_memory()
     args = ["--reserve-vram", "1" if vram < 24576 else "1.5"]

@@ -8,6 +8,11 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import PurePath
 
+try:
+    from runtime_env import is_colab_mode
+except ImportError:
+    from .runtime_env import is_colab_mode
+
 
 PREFIX = "system-backups/"
 DEFAULT_BUCKET = "moody-webui-backups"
@@ -66,8 +71,19 @@ def _client():
 
 
 def status(check_connection=True):
-    endpoint, bucket, _, _ = _settings()
-    result = {"configured": True, "bucket": bucket,
+    try:
+        endpoint, bucket, _, _ = _settings()
+    except R2Error:
+        if is_colab_mode():
+            return {
+                "enabled": False,
+                "configured": False,
+                "connected": False,
+                "bucket": os.environ.get("R2_BUCKET", DEFAULT_BUCKET).strip() or DEFAULT_BUCKET,
+                "message": "İsteğe bağlı (Google Drive aktif)",
+            }
+        raise
+    result = {"enabled": True, "configured": True, "bucket": bucket,
               "endpoint_host": endpoint.split("/", 3)[2], "connected": False}
     if check_connection:
         client, _ = _client()

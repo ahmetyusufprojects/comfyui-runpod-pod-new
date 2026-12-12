@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { LogOut, RefreshCw } from "lucide-react";
+import type { HardwareSummary } from "../../lib/api/client";
 import { PasswordInput } from "../../ui/PasswordInput";
+
+const formatGb = (mb: number) => `${Number((Math.max(0, mb) / 1024).toFixed(1))}`;
+const formatHardwareSummary = (hardware?: HardwareSummary | null): string | null => {
+  if (!hardware) return null;
+  if (hardware.tier === "cpu") return "CPU Modu (GPU seçilmedi)";
+  const gpuLabel = hardware.tier && hardware.tier !== "generic_gpu"
+    ? hardware.tier.toUpperCase()
+    : (hardware.gpu_name || "GPU");
+  return `${gpuLabel} · ${formatGb(hardware.vram_total_mb)} GB VRAM · ${formatGb(hardware.ram_total_mb)} GB RAM · SSD ${formatGb(hardware.ssd_free_mb)} GB boş`;
+};
 
 /** Deliberately narrow: the installer talks only through JSON GET/POST operations. */
 export interface InstallerApi {
@@ -127,19 +138,25 @@ export function InstallerWorkspace({ api }: InstallerWorkspaceProps) {
   if (!user || user.rol !== "admin") return <main className="installer-shell installer-auth"><form onSubmit={login}><span aria-hidden="true">◇</span><p className="installer-eyebrow">YÖNETİCİ PANELİ</p><h1>Kurulum ekranına giriş</h1><p>Bu panelin ayarları ve model indirmeleri için yönetici girişi gerekir.</p><label>Kullanıcı adı<input autoComplete="username" value={loginName} onChange={e => setLoginName(e.target.value)} required /></label><label>Parola<PasswordInput autoComplete="current-password" value={loginPass} onChange={e => setLoginPass(e.target.value)} required /></label>{error && <p role="alert">{error}</p>}<button disabled={busy}>{busy ? "Giriş yapılıyor…" : "Giriş yap"}</button></form></main>;
 
   const progress = record(status.ilerleme), active = status.aktif as string | undefined, queued: string[] = status.sirada || [];
+  const platform = String(ready.platform || status.platform || "runpod");
+  const isColab = platform === "colab";
+  const hardware = (ready.hardware || status.hardware) as HardwareSummary | null | undefined;
+  const hardwareSummary = formatHardwareSummary(hardware);
   const headerLabel = String(ready.volume_label || "Volume");
-  const storageSummary = ready.storage_persistent
-    ? (ready.volume_label ? `${headerLabel} bağlı · genel ayarlar korunur` : "Kalıcı volume bağlı · genel ayarlar korunur")
-    : ready.volume_attached
-      ? `${headerLabel} bağlı · Yedek deposu hazır`
-      : "Volume yok · Pod diskindeki dosyalar geçicidir";
+  const storageSummary = ready.storage_mode === "drive_manual"
+    ? "Google Drive bağlı · Modeller ve yedekler korunur"
+    : ready.storage_persistent
+      ? (ready.volume_label ? `${headerLabel} bağlı · genel ayarlar korunur` : "Kalıcı volume bağlı · genel ayarlar korunur")
+      : ready.volume_attached
+        ? `${headerLabel} bağlı · Yedek deposu hazır`
+        : "Volume yok · Pod diskindeki dosyalar geçicidir";
   return <main className="installer-shell">
-    <header className="installer-header"><div><p className="installer-eyebrow">MOODY STUDIO · RUNPOD</p><h1>Kurulum ve sistem yönetimi</h1><p>{storageSummary}</p></div><div className="installer-header-actions"><span>{user.parolasiz ? "Parolasız yönetici" : user.kullanici}</span><button type="button" onClick={() => void refresh()} aria-label="Yenile"><RefreshCw size={17}/></button>{!user.parolasiz && <button type="button" onClick={() => void logout()}><LogOut size={16}/> Çıkış</button>}</div></header>
+    <header className="installer-header"><div><p className="installer-eyebrow">{isColab ? "MOODY STUDIO · COLAB" : "MOODY STUDIO · RUNPOD"}</p><h1>Kurulum ve sistem yönetimi</h1><p>{storageSummary}</p>{hardwareSummary && <p className="installer-hardware-pill" data-tier={hardware?.tier}>{hardwareSummary}</p>}</div><div className="installer-header-actions"><span>{user.parolasiz ? "Parolasız yönetici" : user.kullanici}</span><button type="button" onClick={() => void refresh()} aria-label="Yenile"><RefreshCw size={17}/></button>{!user.parolasiz && <button type="button" onClick={() => void logout()}><LogOut size={16}/> Çıkış</button>}</div></header>
     {error && <p className="installer-alert" role="alert">{error}</p>}
     <nav className="installer-tabs" aria-label="Kurulum bölümleri">{([ ["downloads", "⇩", "İndirmeler"], ["settings", "⚙", "Genel ayarlar"], ["backups", "▣", "Yedekler"], ["system", "⌘", "Sistem"] ] as const).map(([id, icon, label]) => <button key={id} type="button" aria-current={tab === id ? "page" : undefined} onClick={() => setTab(id)}><span aria-hidden="true">{icon}</span>{label}</button>)}</nav>
     {tab === "downloads" && <section className="installer-section" data-state={busy?"submitting":"idle"} aria-busy={busy}><div className="installer-section-heading"><div><h2>Model indirmeleri</h2><p>Bağımlılıklar otomatik sırayla hazırlanır. Sıra değişikliği sunucu tarafından doğrulanır.</p></div><button type="button" onClick={() => void loadStatus()}><RefreshCw size={16}/> Durumu yenile</button></div>
       {active && <article className="installer-progress"><div><b>{groupMap.get(active)?.ad || active} · {progress.stage || "Hazırlanıyor"}</b><span>{Number.isFinite(progress.rate_mib_s) ? `${Number(progress.rate_mib_s).toFixed(1)} MiB/sn` : ""}</span></div><p>{progress.file || ""}</p><progress max={Number(progress.total) || 100} value={Number(progress.total) ? Number(progress.downloaded) : undefined}/><small>{Number(progress.total) ? `${humanBytes(Number(progress.downloaded) || 0)} / ${humanBytes(Number(progress.total))}` : "İşlem sürüyor…"}</small></article>}
-      <div className="installer-card-grid">{groups.map(g => { const state = g.durum || "idle", index = queued.indexOf(g.id); return <article className="installer-card" key={g.id}><div className="installer-card-title"><h3>{g.ad}</h3><span data-state={state}>{actionLabels[state] || state}</span></div><p>{g.ayrinti || ""}</p>{g.bagimliliklar?.length > 0 && <small>Önce hazırlanır: {g.bagimliliklar.map((id: string) => groupMap.get(id)?.ad || id).join(", ")}</small>}<div className="installer-actions">
+      <div className="installer-card-grid">{groups.map(g => { const state = g.durum || "idle", index = queued.indexOf(g.id), hwWarning = isColab ? hardware?.warning_groups?.[g.id] : undefined, hwRecommended = isColab && !hwWarning && Boolean(hardware?.recommended_groups?.includes(g.id)); return <article className="installer-card" key={g.id}><div className="installer-card-title"><h3>{g.ad}</h3><span data-state={state}>{actionLabels[state] || state}</span>{hwRecommended && <span className="installer-hw-badge">Önerilen</span>}</div><p>{g.ayrinti || ""}</p>{hwWarning && <small className="installer-hw-warning" title={hwWarning}>{hwWarning}</small>}{g.bagimliliklar?.length > 0 && <small>Önce hazırlanır: {g.bagimliliklar.map((id: string) => groupMap.get(id)?.ad || id).join(", ")}</small>}<div className="installer-actions">
         {index >= 0 ? <><button disabled={busy || index === 0} onClick={() => void action("sira", { grup: g.id, yon: "sonraki" })} aria-label={`${g.ad} aktif işten sonra al`}>Sonraki iş</button><button disabled={busy || index === 0} onClick={() => void action("sira", { grup: g.id, yon: "yukari" })} aria-label={`${g.ad} yukarı al`}>↑</button><button disabled={busy || index === queued.length - 1} onClick={() => void action("sira", { grup: g.id, yon: "asagi" })} aria-label={`${g.ad} aşağı al`}>↓</button><button disabled={busy} onClick={() => void action("duraklat", { grup: g.id })}>Duraklat</button><button disabled={busy} onClick={() => void action("iptal", { grup: g.id })}>Sıradan çıkar</button></>
           : active === g.id && state === "running" ? <><button disabled={busy} onClick={() => void action("duraklat", { grup: g.id })}>Duraklat</button><button disabled={busy} onClick={() => void action("iptal", { grup: g.id })}>İndirmeyi iptal et</button></>
           : state === "paused" ? <><button disabled={busy} onClick={() => void action("devam", { grup: g.id })}>Devam et</button><button disabled={busy} onClick={() => void action("iptal", { grup: g.id })}>İptal et</button></>
@@ -303,7 +320,7 @@ function BackupPanel({ready,backupList,setBackupList,volumeBackups,setVolumeBack
   };
   const exportLocal=async()=>{if(password.length<8)throw new Error("Yeni yedek parolası en az 8 karakter olmalı.");const res=await fetch("/api/backup-export",{method:"POST",credentials:"same-origin",headers:{"X-Backup-Password":password,...(excludeMedia?{"X-Backup-Media":"exclude"}:{})}});if(!res.ok){const body=await res.json().catch(()=>({}));throw new Error(body.hata||"Yedek dışa aktarılamadı.");}const url=URL.createObjectURL(await res.blob()),a=document.createElement("a");a.href=url;a.download="webui-system.wuis.gpg";a.click();window.setTimeout(()=>URL.revokeObjectURL(url),1000);setStatus(excludeMedia?"Medyasız, şifreli yedek indirildi.":"Tam sistem yedeği şifrelenerek indirildi.");};
   const importLocal=async()=>{if(!restorePassword)throw new Error("Yedek parolası gerekli.");const {id,key}=await getFileToken();try{await importToken(id);setLocalValue(key,null);setFileToken("");setProgress(100);setStatus("Yedek geri yüklendi. Yedekteki hesapla yeniden giriş yap.");}catch(error){if((error as Error & {clearUpload?:boolean})?.clearUpload){setLocalValue(key,null);setFileToken("");}throw error;}};
-  const refresh=async()=>{const data=await rawJson<Dict>("/api/r2-backups");setBackupList(data);setStatus(data.connected?`R2 bağlı · ${data.bucket}`:data.error||"R2 yapılandırılmamış.");};
+  const refresh=async()=>{const data=await rawJson<Dict>("/api/r2-backups");setBackupList(data);setStatus(data.connected?`R2 bağlı · ${data.bucket}`:data.message||data.error||"R2 yapılandırılmamış.");};
   const refreshVolume=async()=>{const data=await rawJson<Dict>("/api/volume-backups");setVolumeBackups(data);setStatus(data.enabled?`${data.label||volumeLabel} bağlı · ${(data.backups||[]).length} yedek`:data.error||"Volume yedek deposu kullanılamıyor.");};
   const scanDrive=async()=>{setDriveScanning(true);try{const data=await rawJson<Dict>("/api/volume-backups/drive-files");setDriveFiles(data);setStatus(data.enabled?`${data.root_label||"Google Drive"} tarandı · ${(data.files||[]).length} sistem yedeği bulundu.`:data.error||"Google Drive taraması kullanılamıyor.");}finally{setDriveScanning(false);}};
   const waitRestoreWithProgress=async(token:string,pendingPromise:Promise<Dict>)=>{let done=false;const wrapped=pendingPromise.then(value=>({value}),error=>({error})).then(result=>{done=true;return result;});while(!done){try{const state=await rawJson<Dict>(`/api/backup-progress?token=${encodeURIComponent(token)}`);setStatus(`${backupStageLabel(state.stage)}${state.files?` · ${state.files} dosya`:""}${state.bytes?` · ${humanBytes(Number(state.bytes))}`:""}`);if(state.total)setProgress(Math.round(100*Number(state.bytes||0)/Number(state.total)));}catch{}await wait(850);}const result=await wrapped;if("error" in result)throw result.error;return result.value||{};};

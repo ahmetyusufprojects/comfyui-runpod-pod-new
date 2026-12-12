@@ -733,14 +733,39 @@ async function refresh() {
   if(busy) return; busy=true;
   try {
     const readiness=await api('/api/setup-state');
+    const isColab=readiness.platform==='colab';
+    const eyebrow=$('platformEyebrow');
+    if(eyebrow) eyebrow.textContent=isColab?'COLAB · YÖNETİM':'RUNPOD · YÖNETİM';
     $('connection').textContent=readiness.hazir?'Bağlı · kurulum hazır':'Bağlı · hazırlanıyor';
     const storage=$('storageMode');
     const volLabel=readiness.volume_label||'Volume';
     if(storage){
-      const storageKnown=['ephemeral','persistent'].includes(readiness.storage_mode)||Boolean(readiness.volume_attached);
+      const storageKnown=['ephemeral','persistent','drive_manual'].includes(readiness.storage_mode)||Boolean(readiness.volume_attached);
       storage.hidden=!storageKnown;
-      storage.textContent=readiness.storage_persistent?'Kalıcı volume bağlı':readiness.volume_attached?`${volLabel} bağlı · Yedek deposu hazır`:'Volume yok · geçici disk';
+      storage.textContent=readiness.storage_mode==='drive_manual'
+        ?'Google Drive bağlı · Modeller ve yedekler korunur'
+        :readiness.storage_persistent
+          ?'Kalıcı volume bağlı'
+          :readiness.volume_attached
+            ?`${volLabel} bağlı · Yedek deposu hazır`
+            :'Volume yok · geçici disk';
       storage.title=readiness.storage_persistent?'Genel ayarlar ve doğrulanmış kasa kopyaları volume üzerinde saklanır.':readiness.volume_attached?`${volLabel} bağlı; Yedekler sekmesinden şifreli sistem yedeği alabilirsiniz.`:'Pod durdurulur, yeniden başlatılır veya silinirse kullanıcı verileri ve ayarlar kaybolur.';
+    }
+    const hwEl=$('hardwareInfo');
+    if(hwEl){
+      const hw=readiness.hardware;
+      if(hw&&typeof hw==='object'){
+        const fmtGb=mb=>Number((Math.max(0,Number(mb)||0)/1024).toFixed(1));
+        if(hw.tier==='cpu'){
+          hwEl.textContent='CPU Modu (GPU seçilmedi)';
+        }else{
+          const gpuLabel=hw.tier&&hw.tier!=='generic_gpu'?String(hw.tier).toUpperCase():(hw.gpu_name||'GPU');
+          hwEl.textContent=`${gpuLabel} · ${fmtGb(hw.vram_total_mb)} GB VRAM · ${fmtGb(hw.ram_total_mb)} GB RAM · SSD ${fmtGb(hw.ssd_free_mb)} GB boş`;
+        }
+        hwEl.hidden=false;
+      }else{
+        hwEl.hidden=true;
+      }
     }
     const flexSection=$('flexCheckpointSection');
     if(flexSection) flexSection.hidden=!(readiness.storage_persistent||readiness.flex_configured);

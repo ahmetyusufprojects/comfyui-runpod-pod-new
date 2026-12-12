@@ -3,14 +3,348 @@
 Shared runtime state and public compatibility API live in pod_setup.
 """
 
+import os
+from pathlib import Path
+import re
+import shutil
+import time
+import urllib.parse
+
 import pod_setup as _ctx
+
+try:
+    from runtime_env import is_colab_mode
+except ImportError:
+    from ..runtime_env import is_colab_mode
+
+_RETRY_BACKOFF_SECONDS = (5, 15, 30)
+_GIB = 1024 * 1024 * 1024
+_REAL_TIME_SLEEP = time.sleep
+
+
+def _which(binary: str) -> str | None:
+    ctx_shutil = getattr(_ctx, "shutil", None)
+    if ctx_shutil is not None and ctx_shutil is not shutil:
+        found = ctx_shutil.which(binary)
+        if found is not None:
+            return found
+    return shutil.which(binary)
+
+
+def _disk_usage(path: Path):
+    ctx_shutil = getattr(_ctx, "shutil", None)
+    if ctx_shutil is not None and ctx_shutil is not shutil:
+        return ctx_shutil.disk_usage(path)
+    return shutil.disk_usage(path)
+
+
+def _resolve_path_safe(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return Path(os.path.abspath(path))
+
+
+def _runtime_root() -> Path:
+    root = getattr(_ctx, "ROOT", None)
+    if root is not None:
+        return Path(root)
+    return Path(_ctx.os.environ.get("POD_RUNTIME_ROOT", "/opt/runtime"))
+
+
+def _log_line(message: str) -> None:
+    root = _runtime_root()
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / "setup.log").open("a", encoding="utf-8") as log:
+        log.write(message.rstrip("\n") + "\n")
+
+
+def _hf_token_error_message() -> str:
+    if is_colab_mode():
+        return "Model erişim izni gerekiyor. Colab Secrets (🔑) bölümüne HF_TOKEN ekleyin."
+    return "Model erişim izni gerekiyor. Pod’a HF_TOKEN ekleyin."
+
+
+def _civitai_missing_token_message() -> str:
+    if is_colab_mode():
+        return "Moody Anima için Colab Secrets (🔑) bölümüne CIVITAI_TOKEN ekleyin."
+    return "Moody Anima için Pod’a CIVITAI_TOKEN ekleyin."
+
+
+def _civitai_rejected_token_message() -> str:
+    if is_colab_mode():
+        return "Civitai model erişimi reddedildi; Colab Secrets (🔑) bölümündeki CIVITAI_TOKEN ayarını kontrol edin."
+    return "Civitai model erişimi reddedildi; Pod Secret ayarını kontrol edin."
+
+
+def _is_drive_destination(target: Path) -> bool:
+    if not is_colab_mode():
+        return False
+    candidates = [Path(os.path.abspath(target)), _resolve_path_safe(target)]
+    drive_root = Path("/content/drive")
+    vol_raw = (_ctx.os.environ.get("POD_VOLUME_MOUNT") or "").strip()
+    vol_paths = []
+    if vol_raw:
+        vol_path = Path(vol_raw)
+        if vol_path != Path("/"):
+            vol_paths.extend([Path(os.path.abspath(vol_path)), _resolve_path_safe(vol_path)])
+    for cand in candidates:
+        if cand == drive_root or cand.is_relative_to(drive_root):
+            return True
+        for vp in vol_paths:
+            if vp != Path("/") and (cand == vp or cand.is_relative_to(vp)):
+                return True
+    return False
+
+
+def _staging_plan(target: Path, file: dict) -> tuple[bool, Path | None]:
+    """Use local SSD staging on Colab when writing to Google Drive and space permits."""
+    if not _is_drive_destination(target):
+        return False, None
+    runtime_root = _runtime_root()
+    probe = runtime_root
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    if not probe.exists():
+        probe = Path("/")
+    try:
+        ssd_free = int(_disk_usage(probe).free)
+    except OSError:
+        return False, None
+    expected_size = int(file.get("size") or 0)
+    required = int(expected_size * 1.15) + 2 * _GIB if expected_size > 0 else 4 * _GIB
+    if ssd_free <= required:
+        return False, None
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", file.get("name") or target.name).strip("._") or "model"
+    stage_dir = runtime_root / ".download-stage"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    return True, stage_dir / f"{safe_name}.part"
+
+
+def _promote_to_target(source: Path, target: Path, file: dict, cancel, group: str, *, use_stage: bool) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not use_stage:
+        source.replace(target)
+        _ctx._write_verification(target, file)
+        return
+    tmp_dest = target.with_name(target.name + ".tmp")
+    total = source.stat().st_size if source.is_file() else file.get("size")
+    copied = 0
+    last_report = 0.0
+    try:
+        with source.open("rb") as src_stream, tmp_dest.open("wb") as dst_stream:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise _ctx.DownloadCancelled(
+                        "Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir."
+                    )
+                chunk = src_stream.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                dst_stream.write(chunk)
+                copied += len(chunk)
+                now = _ctx.time.monotonic()
+                if now - last_report >= 0.5:
+                    _ctx._progress(
+                        group,
+                        "Drive'a kopyalanıyor",
+                        name=file["name"],
+                        downloaded=copied,
+                        total=total,
+                    )
+                    last_report = now
+            dst_stream.flush()
+            os.fsync(dst_stream.fileno())
+        os.replace(tmp_dest, target)
+        _ctx._write_verification(target, file)
+    except BaseException:
+        tmp_dest.unlink(missing_ok=True)
+        raise
+
+
+def _backoff_sleep(delay: float, cancel) -> None:
+    if cancel is not None and cancel.is_set():
+        raise _ctx.DownloadCancelled(
+            "Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir."
+        )
+    sleep_fn = getattr(_ctx.time, "sleep", time.sleep)
+    if sleep_fn is not _REAL_TIME_SLEEP:
+        sleep_fn(delay)
+    elif time.sleep is not _REAL_TIME_SLEEP:
+        time.sleep(delay)
+    elif cancel is not None and hasattr(cancel, "wait"):
+        cancel.wait(timeout=delay)
+    else:
+        sleep_fn(delay)
+    if cancel is not None and cancel.is_set():
+        raise _ctx.DownloadCancelled(
+            "Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir."
+        )
+
+
+def _aria2c_download(
+    url: str,
+    dest_part: Path,
+    file: dict,
+    cancel,
+    group: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> bool:
+    aria2c_bin = _which("aria2c")
+    if not aria2c_bin or not is_colab_mode():
+        return False
+    dest_part.parent.mkdir(parents=True, exist_ok=True)
+    runtime_root = _runtime_root()
+    runtime_root.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        aria2c_bin,
+        "-x",
+        "4",
+        "-s",
+        "4",
+        "-k",
+        "16M",
+        "--continue=true",
+        "--max-tries=6",
+        "--retry-wait=5",
+        "--auto-file-renaming=false",
+        "--allow-overwrite=true",
+        "--console-log-level=warn",
+        "--summary-interval=0",
+        "-d",
+        str(dest_part.parent),
+        "-o",
+        dest_part.name,
+    ]
+    for key, value in (headers or {}).items():
+        cmd.extend(["--header", f"{key}: {value}"])
+    cmd.append(url)
+
+    previous_time = _ctx.time.monotonic()
+    previous_size = dest_part.stat().st_size if dest_part.exists() else 0
+    process = None
+    try:
+        with (runtime_root / "setup.log").open("ab") as log:
+            process = _ctx.subprocess.Popen(
+                cmd,
+                stdin=_ctx.subprocess.DEVNULL,
+                stdout=log,
+                stderr=_ctx.subprocess.STDOUT,
+                cwd=runtime_root,
+                start_new_session=True,
+            )
+            with _ctx._lock:
+                _ctx._active_process = process
+            while process.poll() is None:
+                if cancel.is_set():
+                    _ctx._stop_process(process)
+                    raise _ctx.DownloadCancelled(
+                        "Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir."
+                    )
+                _ctx.time.sleep(1)
+                size = dest_part.stat().st_size if dest_part.exists() else 0
+                now = _ctx.time.monotonic()
+                rate = max(0, size - previous_size) / max(now - previous_time, 0.001) / (1024 * 1024)
+                _ctx._progress(
+                    group,
+                    "İndiriliyor",
+                    name=file["name"],
+                    downloaded=size,
+                    total=file.get("size"),
+                    rate=round(rate, 2),
+                )
+                previous_time, previous_size = now, size
+    except _ctx.DownloadCancelled:
+        raise
+    except OSError as exc:
+        _log_line(f"[pod-setup] aria2c başlatılamadı ({type(exc).__name__}); yedek indiriciye geçiliyor.")
+        return False
+    finally:
+        if process is not None:
+            with _ctx._lock:
+                if _ctx._active_process is process:
+                    _ctx._active_process = None
+    if cancel.is_set():
+        raise _ctx.DownloadCancelled(
+            "Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir."
+        )
+    if process.returncode != 0:
+        dest_part.with_name(dest_part.name + ".aria2").unlink(missing_ok=True)
+        _log_line(f"[pod-setup] aria2c başarısız oldu (kod {process.returncode}); yedek indiriciye geçiliyor.")
+        return False
+    dest_part.with_name(dest_part.name + ".aria2").unlink(missing_ok=True)
+    return True
+
+
+def _run_urllib_helper(helper: str, payload: bytes, temp: Path, file: dict, cancel, group: str) -> int:
+    runtime_root = _runtime_root()
+    runtime_root.mkdir(parents=True, exist_ok=True)
+    previous_time = _ctx.time.monotonic()
+    previous_size = temp.stat().st_size if temp.exists() else 0
+    process = None
+    try:
+        with (runtime_root / "setup.log").open("ab") as log:
+            process = _ctx.subprocess.Popen(
+                [_ctx.sys.executable, "-c", helper],
+                stdin=_ctx.subprocess.PIPE,
+                stdout=log,
+                stderr=_ctx.subprocess.STDOUT,
+                cwd=runtime_root,
+                start_new_session=True,
+            )
+            with _ctx._lock:
+                _ctx._active_process = process
+            process.stdin.write(payload)
+            process.stdin.close()
+            while process.poll() is None:
+                if cancel.is_set():
+                    _ctx._stop_process(process)
+                    raise _ctx.DownloadCancelled(
+                        "Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir."
+                    )
+                _ctx.time.sleep(1)
+                size = temp.stat().st_size if temp.exists() else 0
+                now = _ctx.time.monotonic()
+                rate = max(0, size - previous_size) / max(now - previous_time, 0.001) / (1024 * 1024)
+                _ctx._progress(
+                    group,
+                    "İndiriliyor",
+                    name=file["name"],
+                    downloaded=size,
+                    total=file.get("size"),
+                    rate=round(rate, 2),
+                )
+                previous_time, previous_size = now, size
+    finally:
+        if process is not None:
+            with _ctx._lock:
+                if _ctx._active_process is process:
+                    _ctx._active_process = None
+    if cancel.is_set():
+        raise _ctx.DownloadCancelled(
+            "Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir."
+        )
+    return int(process.returncode or 0)
+
+
+def _hf_resolve_url(file: dict) -> str:
+    revision = urllib.parse.quote(str(file.get("revision") or "main"), safe="")
+    path = urllib.parse.quote(str(file["path"]).lstrip("/"), safe="/")
+    return f"https://huggingface.co/{file['repo']}/resolve/{revision}/{path}"
+
 
 def _model(file, cancel, group):
     directory = _ctx.MODELS / file["dir"]
     target = directory / file["name"]
     if target.is_file() and target.stat().st_size:
-        _ctx._progress(group, "Dosya doğrulanıyor", name=file["name"],
-                  downloaded=target.stat().st_size, total=file.get("size"))
+        _ctx._progress(
+            group,
+            "Dosya doğrulanıyor",
+            name=file["name"],
+            downloaded=target.stat().st_size,
+            total=file.get("size"),
+        )
         if _ctx._valid_model(target, file):
             _ctx._write_verification(target, file)
             return
@@ -23,8 +357,17 @@ def _model(file, cancel, group):
     if source_type == "url":
         _ctx._url_model(target, file, cancel, group)
         return
-    xet_dir = directory / ".incoming"
-    http_dir = directory / ".incoming-http"
+
+    use_stage, staged_part = _staging_plan(target, file)
+    if use_stage and staged_part is not None:
+        xet_dir = staged_part.parent / f"{staged_part.name}.hf-xet"
+        http_dir = staged_part.parent / f"{staged_part.name}.hf-http"
+        aria2_part = staged_part
+    else:
+        xet_dir = directory / ".incoming"
+        http_dir = directory / ".incoming-http"
+        aria2_part = target.with_suffix(".part")
+
     helper = """import json, os, sys
 from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import HfHubHTTPError
@@ -62,129 +405,227 @@ try:
                     filename=c['path'], local_dir=c['local_dir'],
                     token=os.environ.get('HF_TOKEN') or False)
 except HfHubHTTPError as e:
-    print('HTTP ' + str(getattr(getattr(e, 'response', None), 'status_code', 0)),
-          file=sys.stderr, flush=True)
-    sys.exit(42 if getattr(getattr(e, 'response', None), 'status_code', 0) in (401, 403) else 1)
+    status = getattr(getattr(e, 'response', None), 'status_code', 0)
+    print('HTTP ' + str(status), file=sys.stderr, flush=True)
+    if status in (401, 403):
+        sys.exit(42)
+    if status in (429, 502, 503):
+        sys.exit(44)
+    sys.exit(1)
 """
-    root_log = _ctx.ROOT / "setup.log"
-    _ctx.ROOT.mkdir(parents=True, exist_ok=True)
+    runtime_root = _runtime_root()
+    root_log = runtime_root / "setup.log"
+    runtime_root.mkdir(parents=True, exist_ok=True)
     try:
         stall_limit = max(5, min(1800, int(_ctx.os.environ.get("POD_HF_STALL_SECONDS", "120"))))
     except ValueError:
         stall_limit = 120
     http_requested = _ctx.os.environ.get("HF_HUB_DISABLE_XET", "").lower() in ("1", "true", "yes", "on")
-    http_resume = (_ctx._hf_incomplete_file(http_dir, file["path"])
-                   or (http_dir / file["path"]).is_file())
-    modes = ["http"] if http_requested or http_resume else ["xet", "http"]
-    for mode in modes:
-        if cancel.is_set():
-            raise _ctx.DownloadCancelled("Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir.")
-        incoming = http_dir if mode == "http" else xet_dir
-        source = incoming / file["path"]
-        source.parent.mkdir(parents=True, exist_ok=True)
-        previous_time = _ctx.time.monotonic()
-        last_activity = previous_time
-        partial = _ctx._hf_incomplete_file(incoming, file["path"])
-        progress_file = partial if partial and partial.exists() else source
-        previous_size = progress_file.stat().st_size if progress_file.exists() else 0
-        previous_progress_path = partial
-        process = None
-        stalled = False
-        xet_progress = incoming / ".xet-progress"
-        xet_progress.unlink(missing_ok=True)
-        env = _ctx.os.environ.copy()
-        if mode == "http":
-            env["HF_HUB_DISABLE_XET"] = "1"
-        try:
-            with root_log.open("ab") as log:
-                process = _ctx.subprocess.Popen([_ctx.sys.executable, "-c", helper], stdin=_ctx.subprocess.PIPE,
-                                           stdout=log, stderr=_ctx.subprocess.STDOUT, cwd=_ctx.ROOT,
-                                           env=env, start_new_session=True)
-                with _ctx._lock:
-                    _ctx._active_process = process
-                payload = _ctx.json.dumps({"repo": file["repo"], "revision": file.get("revision"),
-                                      "path": file["path"], "local_dir": str(incoming),
-                                      "progress": str(xet_progress)}).encode("utf-8")
-                process.stdin.write(payload)
-                process.stdin.close()
-                activity_io = _ctx._process_io_bytes(process.pid)
-                while process.poll() is None:
-                    if cancel.is_set():
-                        _ctx._stop_process(process)
-                        raise _ctx.DownloadCancelled("Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir.")
-                    _ctx.time.sleep(1)
-                    now = _ctx.time.monotonic()
-                    partial = _ctx._hf_incomplete_file(incoming, file["path"])
-                    progress_file = partial if partial and partial.exists() else source
-                    try:
-                        current_size = progress_file.stat().st_size
-                    except OSError:
-                        current_size = previous_size
-                    if mode == "xet":
-                        try:
-                            current_size = int(xet_progress.read_text())
-                        except (OSError, ValueError):
-                            # An Xet sparse file's length can jump ahead of actual progress.
-                            current_size = 0
-                    current_io = _ctx._process_io_bytes(process.pid)
-                    if (current_size != previous_size or
-                            (current_io is not None and activity_io is not None
-                             and current_io - activity_io >= 65536)):
-                        last_activity = now
-                        activity_io = current_io
-                    elif activity_io is None and current_io is not None:
-                        activity_io = current_io
-                    stable_partial = (mode == "xet" and xet_progress.exists()) or bool(
-                        mode == "http" and partial and previous_progress_path == progress_file)
-                    rate = (max(0, current_size - previous_size)
-                            / max(now - previous_time, .001) / (1024 * 1024)
-                            if stable_partial else None)
-                    _ctx._progress(group, "İndiriliyor", name=file["name"],
-                              downloaded=current_size, total=file.get("size"),
-                              rate=round(rate, 2) if rate is not None else None)
-                    previous_time, previous_size = now, current_size
-                    previous_progress_path = partial
-                    if now - last_activity >= stall_limit:
-                        stalled = True
-                        _ctx._stop_process(process)
-                        break
-        finally:
-            if process is not None:
-                with _ctx._lock:
-                    if _ctx._active_process is process:
-                        _ctx._active_process = None
-        xet_progress.unlink(missing_ok=True)
-        if cancel.is_set():
-            raise _ctx.DownloadCancelled("Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir.")
-        if process.returncode == 42:
-            raise RuntimeError("Model erişim izni gerekiyor. Pod’a HF_TOKEN ekleyin.")
-        if not stalled and process.returncode == 0:
-            _ctx._progress(group, "Dosya doğrulanıyor", name=file["name"],
-                      downloaded=source.stat().st_size if source.is_file() else 0,
-                      total=file.get("size"))
-            if _ctx._valid_model(source, file):
-                target.parent.mkdir(parents=True, exist_ok=True)
-                source.replace(target)
-                _ctx._write_verification(target, file)
-                return
-            source.unlink(missing_ok=True)
-        if mode == "xet":
-            with root_log.open("a", encoding="utf-8") as log:
-                log.write("[pod-setup] Xet indirmesi ilerlemedi veya başarısız oldu; HTTP ile yeniden deneniyor.\n")
-            # Xet's partial may contain out-of-order blocks; never resume it as HTTP.
-            partial = _ctx._hf_incomplete_file(xet_dir, file["path"])
-            if partial:
-                partial.unlink(missing_ok=True)
-            continue
+    http_resume = bool(_ctx._hf_incomplete_file(http_dir, file["path"]) or (http_dir / file["path"]).is_file())
+    aria2_available = is_colab_mode() and bool(_which("aria2c"))
+    if http_requested or http_resume:
+        if http_resume:
+            modes = ["http", "aria2c"] if aria2_available else ["http"]
+        else:
+            modes = ["aria2c", "http"] if aria2_available else ["http"]
+    else:
+        modes = ["xet", "aria2c", "http"] if aria2_available else ["xet", "http"]
+
+    try:
+        for mode in modes:
+            if cancel.is_set():
+                raise _ctx.DownloadCancelled(
+                    "Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir."
+                )
+            if mode == "aria2c":
+                token = (_ctx.os.environ.get("HF_TOKEN") or "").strip()
+                headers = {"Authorization": f"Bearer {token}"} if token and not token.startswith("{{") else None
+                if _aria2c_download(_hf_resolve_url(file), aria2_part, file, cancel, group, headers=headers):
+                    _ctx._progress(
+                        group,
+                        "Dosya doğrulanıyor",
+                        name=file["name"],
+                        downloaded=aria2_part.stat().st_size if aria2_part.is_file() else 0,
+                        total=file.get("size"),
+                    )
+                    if _ctx._valid_model(aria2_part, file):
+                        _promote_to_target(aria2_part, target, file, cancel, group, use_stage=use_stage)
+                        return
+                    aria2_part.unlink(missing_ok=True)
+                continue
+
+            incoming = http_dir if mode == "http" else xet_dir
+            source = incoming / file["path"]
+            source.parent.mkdir(parents=True, exist_ok=True)
+
+            for attempt in range(len(_RETRY_BACKOFF_SECONDS) + 1):
+                if cancel.is_set():
+                    raise _ctx.DownloadCancelled(
+                        "Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir."
+                    )
+                previous_time = _ctx.time.monotonic()
+                last_activity = previous_time
+                partial = _ctx._hf_incomplete_file(incoming, file["path"])
+                progress_file = partial if partial and partial.exists() else source
+                previous_size = progress_file.stat().st_size if progress_file.exists() else 0
+                previous_progress_path = partial
+                process = None
+                stalled = False
+                xet_progress = incoming / ".xet-progress"
+                xet_progress.unlink(missing_ok=True)
+                env = _ctx.os.environ.copy()
+                if mode == "http":
+                    env["HF_HUB_DISABLE_XET"] = "1"
+                try:
+                    with root_log.open("ab") as log:
+                        process = _ctx.subprocess.Popen(
+                            [_ctx.sys.executable, "-c", helper],
+                            stdin=_ctx.subprocess.PIPE,
+                            stdout=log,
+                            stderr=_ctx.subprocess.STDOUT,
+                            cwd=runtime_root,
+                            env=env,
+                            start_new_session=True,
+                        )
+                        with _ctx._lock:
+                            _ctx._active_process = process
+                        payload = _ctx.json.dumps(
+                            {
+                                "repo": file["repo"],
+                                "revision": file.get("revision"),
+                                "path": file["path"],
+                                "local_dir": str(incoming),
+                                "progress": str(xet_progress),
+                            }
+                        ).encode("utf-8")
+                        process.stdin.write(payload)
+                        process.stdin.close()
+                        activity_io = _ctx._process_io_bytes(process.pid)
+                        while process.poll() is None:
+                            if cancel.is_set():
+                                _ctx._stop_process(process)
+                                raise _ctx.DownloadCancelled(
+                                    "Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir."
+                                )
+                            _ctx.time.sleep(1)
+                            now = _ctx.time.monotonic()
+                            partial = _ctx._hf_incomplete_file(incoming, file["path"])
+                            progress_file = partial if partial and partial.exists() else source
+                            try:
+                                current_size = progress_file.stat().st_size
+                            except OSError:
+                                current_size = previous_size
+                            if mode == "xet":
+                                try:
+                                    current_size = int(xet_progress.read_text())
+                                except (OSError, ValueError):
+                                    # An Xet sparse file's length can jump ahead of actual progress.
+                                    current_size = 0
+                            current_io = _ctx._process_io_bytes(process.pid)
+                            if (
+                                current_size != previous_size
+                                or (
+                                    current_io is not None
+                                    and activity_io is not None
+                                    and current_io - activity_io >= 65536
+                                )
+                            ):
+                                last_activity = now
+                                activity_io = current_io
+                            elif activity_io is None and current_io is not None:
+                                activity_io = current_io
+                            stable_partial = (mode == "xet" and xet_progress.exists()) or bool(
+                                mode == "http" and partial and previous_progress_path == progress_file
+                            )
+                            rate = (
+                                max(0, current_size - previous_size)
+                                / max(now - previous_time, 0.001)
+                                / (1024 * 1024)
+                                if stable_partial
+                                else None
+                            )
+                            _ctx._progress(
+                                group,
+                                "İndiriliyor",
+                                name=file["name"],
+                                downloaded=current_size,
+                                total=file.get("size"),
+                                rate=round(rate, 2) if rate is not None else None,
+                            )
+                            previous_time, previous_size = now, current_size
+                            previous_progress_path = partial
+                            if now - last_activity >= stall_limit:
+                                stalled = True
+                                _ctx._stop_process(process)
+                                break
+                finally:
+                    if process is not None:
+                        with _ctx._lock:
+                            if _ctx._active_process is process:
+                                _ctx._active_process = None
+                xet_progress.unlink(missing_ok=True)
+                if cancel.is_set():
+                    raise _ctx.DownloadCancelled(
+                        "Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir."
+                    )
+                if process.returncode == 42:
+                    raise RuntimeError(_hf_token_error_message())
+                if not stalled and process.returncode == 44 and attempt < len(_RETRY_BACKOFF_SECONDS):
+                    delay = _RETRY_BACKOFF_SECONDS[attempt]
+                    _log_line(
+                        f"[pod-setup] Hugging Face geçici HTTP hatası; {delay} sn sonra yeniden deneniyor."
+                    )
+                    _backoff_sleep(delay, cancel)
+                    continue
+                if not stalled and process.returncode == 0:
+                    _ctx._progress(
+                        group,
+                        "Dosya doğrulanıyor",
+                        name=file["name"],
+                        downloaded=source.stat().st_size if source.is_file() else 0,
+                        total=file.get("size"),
+                    )
+                    if _ctx._valid_model(source, file):
+                        _promote_to_target(source, target, file, cancel, group, use_stage=use_stage)
+                        return
+                    source.unlink(missing_ok=True)
+                break
+
+            if mode == "xet":
+                _log_line("[pod-setup] Xet indirmesi ilerlemedi veya başarısız oldu; HTTP ile yeniden deneniyor.")
+                # Xet's partial may contain out-of-order blocks; never resume it as HTTP.
+                partial = _ctx._hf_incomplete_file(xet_dir, file["path"])
+                if partial:
+                    partial.unlink(missing_ok=True)
+                continue
+            if mode == "http":
+                raise RuntimeError("Hugging Face indirmesi durdu veya doğrulanamadı; logları kontrol edin.")
         raise RuntimeError("Hugging Face indirmesi durdu veya doğrulanamadı; logları kontrol edin.")
+    finally:
+        if use_stage and staged_part is not None:
+            staged_part.unlink(missing_ok=True)
+            staged_part.with_name(staged_part.name + ".aria2").unlink(missing_ok=True)
+            shutil.rmtree(xet_dir, ignore_errors=True)
+            shutil.rmtree(http_dir, ignore_errors=True)
 
 
 def _civitai_model(target, file, cancel, group):
     token = _ctx.os.environ.get("CIVITAI_TOKEN")
     if not token or token.startswith("{{"):
-        raise RuntimeError("Moody Anima için Pod’a CIVITAI_TOKEN ekleyin.")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temp = target.with_suffix(".part")
+        raise RuntimeError(_civitai_missing_token_message())
+    target = Path(target)
+    use_stage, staged_part = _staging_plan(target, file)
+    temp = staged_part if use_stage and staged_part is not None else target.with_suffix(".part")
+    if not use_stage:
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+    host = file.get("host", "civitai.com")
+    if host not in _ctx._CIVITAI_HOSTS:
+        host = "civitai.com"
+    if host.startswith("www."):
+        host = host[4:]
+    url = f"https://%s/api/download/models/%d" % (host, int(file["version"]))
+
     helper = """import json, os, sys, urllib.error, urllib.request
 c=json.loads(sys.stdin.read()); token=os.environ.get('CIVITAI_TOKEN')
 if not token or token.startswith('{{'):
@@ -205,72 +646,84 @@ try:
 except urllib.error.HTTPError as error:
     print('HTTP %d' % error.code, flush=True)
     if error.code == 416: sys.exit(43)
+    if error.code in (429, 502, 503): sys.exit(44)
     sys.exit(42 if error.code in (401,403) else 1)
 except Exception:
     print('download failed', flush=True); sys.exit(1)
 """
-    previous_time = _ctx.time.monotonic()
-    previous_size = temp.stat().st_size if temp.exists() else 0
-    process = None
-    host = file.get("host", "civitai.com")
-    if host not in _ctx._CIVITAI_HOSTS:
-        host = "civitai.com"
-    if host.startswith("www."):
-        host = host[4:]
-    payload = _ctx.json.dumps({"url": f"https://{host}/api/download/models/{int(file['version'])}",
-                          "part": str(temp)}).encode("utf-8")
+    payload = _ctx.json.dumps({"url": url, "part": str(temp)}).encode("utf-8")
     try:
-        with (_ctx.ROOT / "setup.log").open("ab") as log:
-            process = _ctx.subprocess.Popen([_ctx.sys.executable, "-c", helper],
-                                       stdin=_ctx.subprocess.PIPE, stdout=log,
-                                       stderr=_ctx.subprocess.STDOUT, cwd=_ctx.ROOT,
-                                       start_new_session=True)
-            with _ctx._lock:
-                _ctx._active_process = process
-            process.stdin.write(payload)
-            process.stdin.close()
-            while process.poll() is None:
-                if cancel.is_set():
-                    _ctx._stop_process(process)
-                    raise _ctx.DownloadCancelled("Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir.")
-                _ctx.time.sleep(1)
-                size = temp.stat().st_size if temp.exists() else 0
-                now = _ctx.time.monotonic()
-                rate = max(0, size - previous_size) / max(now - previous_time, .001) / (1024 * 1024)
-                _ctx._progress(group, "İndiriliyor", name=file["name"], downloaded=size,
-                          total=file.get("size"), rate=round(rate, 2))
-                previous_time, previous_size = now, size
+        used_aria2 = _aria2c_download(
+            url,
+            temp,
+            file,
+            cancel,
+            group,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        if used_aria2:
+            _ctx._progress(
+                group,
+                "Dosya doğrulanıyor",
+                name=file["name"],
+                downloaded=temp.stat().st_size if temp.is_file() else 0,
+                total=file.get("size"),
+            )
+            if _ctx._valid_model(temp, file):
+                _promote_to_target(temp, target, file, cancel, group, use_stage=use_stage)
+                return
+            temp.unlink(missing_ok=True)
+
+        returncode = 1
+        for attempt in range(len(_RETRY_BACKOFF_SECONDS) + 1):
+            returncode = _run_urllib_helper(helper, payload, temp, file, cancel, group)
+            if returncode == 44 and attempt < len(_RETRY_BACKOFF_SECONDS):
+                delay = _RETRY_BACKOFF_SECONDS[attempt]
+                _log_line(f"[pod-setup] Civitai geçici HTTP hatası; {delay} sn sonra yeniden deneniyor.")
+                _backoff_sleep(delay, cancel)
+                continue
+            break
+
+        if returncode == 43:
+            _ctx._progress(
+                group,
+                "Dosya doğrulanıyor",
+                name=file["name"],
+                downloaded=temp.stat().st_size if temp.is_file() else 0,
+                total=file.get("size"),
+            )
+        if returncode == 43 and _ctx._valid_model(temp, file):
+            _promote_to_target(temp, target, file, cancel, group, use_stage=use_stage)
+            return
+        if returncode == 42:
+            raise RuntimeError(_civitai_rejected_token_message())
+        if returncode:
+            raise RuntimeError("Civitai modeli indirilemedi; kurulum logunu kontrol edin.")
+        _ctx._progress(
+            group,
+            "Dosya doğrulanıyor",
+            name=file["name"],
+            downloaded=temp.stat().st_size if temp.is_file() else 0,
+            total=file.get("size"),
+        )
+        if not _ctx._valid_model(temp, file):
+            temp.unlink(missing_ok=True)
+            raise RuntimeError("Model dosyasının bütünlüğü doğrulanamadı.")
+        _promote_to_target(temp, target, file, cancel, group, use_stage=use_stage)
     finally:
-        with _ctx._lock:
-            if _ctx._active_process is process:
-                _ctx._active_process = None
-    if cancel.is_set():
-        raise _ctx.DownloadCancelled("Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir.")
-    if process.returncode == 43:
-        _ctx._progress(group, "Dosya doğrulanıyor", name=file["name"],
-                  downloaded=temp.stat().st_size if temp.is_file() else 0,
-                  total=file.get("size"))
-    if process.returncode == 43 and _ctx._valid_model(temp, file):
-        temp.replace(target)
-        _ctx._write_verification(target, file)
-        return
-    if process.returncode == 42:
-        raise RuntimeError("Civitai model erişimi reddedildi; Pod Secret ayarını kontrol edin.")
-    if process.returncode:
-        raise RuntimeError("Civitai modeli indirilemedi; kurulum logunu kontrol edin.")
-    _ctx._progress(group, "Dosya doğrulanıyor", name=file["name"],
-              downloaded=temp.stat().st_size if temp.is_file() else 0,
-              total=file.get("size"))
-    if not _ctx._valid_model(temp, file):
-        temp.unlink(missing_ok=True)
-        raise RuntimeError("Model dosyasının bütünlüğü doğrulanamadı.")
-    temp.replace(target)
-    _ctx._write_verification(target, file)
+        if use_stage and staged_part is not None:
+            staged_part.unlink(missing_ok=True)
+            staged_part.with_name(staged_part.name + ".aria2").unlink(missing_ok=True)
 
 
 def _url_model(target, file, cancel, group):
     """Direct HTTPS downloads use a cancellable worker and resume partial files."""
-    temp = target.with_suffix(".part")
+    target = Path(target)
+    use_stage, staged_part = _staging_plan(target, file)
+    temp = staged_part if use_stage and staged_part is not None else target.with_suffix(".part")
+    if not use_stage:
+        target.parent.mkdir(parents=True, exist_ok=True)
+
     helper = """import json, os, sys, urllib.error, urllib.request
 c=json.loads(sys.stdin.read()); offset=os.path.getsize(c['part']) if os.path.exists(c['part']) else 0
 headers={'User-Agent':'Mozilla/5.0','Accept-Encoding':'identity'}
@@ -285,51 +738,55 @@ try:
                 if not chunk: break
                 output.write(chunk)
 except urllib.error.HTTPError as error:
-    print('HTTP %d' % error.code,flush=True); sys.exit(1)
+    print('HTTP %d' % error.code,flush=True)
+    if error.code in (429, 502, 503): sys.exit(44)
+    sys.exit(1)
 except Exception:
     print('download failed',flush=True); sys.exit(1)
 """
-    previous_time = _ctx.time.monotonic()
-    previous_size = temp.stat().st_size if temp.exists() else 0
-    process = None
+    payload = _ctx.json.dumps({"url": file["url"], "part": str(temp)}).encode("utf-8")
     try:
-        with (_ctx.ROOT / "setup.log").open("ab") as log:
-            process = _ctx.subprocess.Popen([_ctx.sys.executable, "-c", helper],
-                                       stdin=_ctx.subprocess.PIPE, stdout=log,
-                                       stderr=_ctx.subprocess.STDOUT, cwd=_ctx.ROOT,
-                                       start_new_session=True)
-            with _ctx._lock:
-                _ctx._active_process = process
-            payload = _ctx.json.dumps({"url": file["url"], "part": str(temp)}).encode("utf-8")
-            process.stdin.write(payload)
-            process.stdin.close()
-            while process.poll() is None:
-                if cancel.is_set():
-                    _ctx._stop_process(process)
-                    raise _ctx.DownloadCancelled("Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir.")
-                _ctx.time.sleep(1)
-                size = temp.stat().st_size if temp.exists() else 0
-                now = _ctx.time.monotonic()
-                rate = max(0, size - previous_size) / max(now - previous_time, .001) / (1024 * 1024)
-                _ctx._progress(group, "İndiriliyor", name=file["name"], downloaded=size,
-                          total=file.get("size"), rate=round(rate, 2))
-                previous_time, previous_size = now, size
+        used_aria2 = _aria2c_download(file["url"], temp, file, cancel, group)
+        if used_aria2:
+            _ctx._progress(
+                group,
+                "Dosya doğrulanıyor",
+                name=file["name"],
+                downloaded=temp.stat().st_size if temp.is_file() else 0,
+                total=file.get("size"),
+            )
+            if _ctx._valid_model(temp, file):
+                _promote_to_target(temp, target, file, cancel, group, use_stage=use_stage)
+                return
+            temp.unlink(missing_ok=True)
+
+        returncode = 1
+        for attempt in range(len(_RETRY_BACKOFF_SECONDS) + 1):
+            returncode = _run_urllib_helper(helper, payload, temp, file, cancel, group)
+            if returncode == 44 and attempt < len(_RETRY_BACKOFF_SECONDS):
+                delay = _RETRY_BACKOFF_SECONDS[attempt]
+                _log_line(f"[pod-setup] Doğrudan indirmede geçici HTTP hatası; {delay} sn sonra yeniden deneniyor.")
+                _backoff_sleep(delay, cancel)
+                continue
+            break
+
+        if returncode:
+            raise RuntimeError("Model indirilemedi; kurulum logunu kontrol edin.")
+        _ctx._progress(
+            group,
+            "Dosya doğrulanıyor",
+            name=file["name"],
+            downloaded=temp.stat().st_size if temp.is_file() else 0,
+            total=file.get("size"),
+        )
+        if not _ctx._valid_model(temp, file):
+            temp.unlink(missing_ok=True)
+            raise RuntimeError("Model dosyasının bütünlüğü doğrulanamadı.")
+        _promote_to_target(temp, target, file, cancel, group, use_stage=use_stage)
     finally:
-        with _ctx._lock:
-            if _ctx._active_process is process:
-                _ctx._active_process = None
-    if cancel.is_set():
-        raise _ctx.DownloadCancelled("Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir.")
-    if process.returncode:
-        raise RuntimeError("Model indirilemedi; kurulum logunu kontrol edin.")
-    _ctx._progress(group, "Dosya doğrulanıyor", name=file["name"],
-              downloaded=temp.stat().st_size if temp.is_file() else 0,
-              total=file.get("size"))
-    if not _ctx._valid_model(temp, file):
-        temp.unlink(missing_ok=True)
-        raise RuntimeError("Model dosyasının bütünlüğü doğrulanamadı.")
-    temp.replace(target)
-    _ctx._write_verification(target, file)
+        if use_stage and staged_part is not None:
+            staged_part.unlink(missing_ok=True)
+            staged_part.with_name(staged_part.name + ".aria2").unlink(missing_ok=True)
 
 
 def _valid_model(path, file):

@@ -37,15 +37,31 @@ export const productionApi: ProductionApi = {
   get: (path, signal) => getJson(path, signal),
 };
 
+export interface HardwareSummary {
+  tier: string;
+  gpu_name: string;
+  vram_total_mb: number;
+  ram_total_mb: number;
+  ssd_free_mb: number;
+  recommended_groups?: string[];
+  warning_groups?: Record<string, string>;
+}
+
 export interface MainHealth {
   hazir: boolean;
   pid?: number;
+  platform?: string;
+  hardware?: HardwareSummary | null;
+  last_drive_sync?: string | null;
 }
 
 export interface SetupHealth {
   hazir: boolean;
   hata: boolean | string;
   parolasiz: boolean;
+  platform?: string;
+  hardware?: HardwareSummary | null;
+  last_drive_sync?: string | null;
   storage_mode?: string;
   storage_persistent?: boolean;
   volume_attached?: boolean;

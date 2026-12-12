@@ -17,6 +17,24 @@ import urllib.error
 import urllib.request
 
 from . import metrics, prompting, transport
+
+try:
+    from runtime_env import is_colab_mode
+except ImportError:
+    from ..runtime_env import is_colab_mode
+
+try:
+    from pod_setup_modules import hardware as _hardware_mod
+    from pod_setup_modules.hardware import detect_hardware
+except ImportError:
+    try:
+        from ..pod_setup_modules import hardware as _hardware_mod
+        from ..pod_setup_modules.hardware import detect_hardware
+    except ImportError:
+        _hardware_mod = None
+        detect_hardware = None
+
+_ORIG_DETECT_HARDWARE = detect_hardware
 from .prompting import (SISTEM_PROMPTU, MOD_TALIMATI, MODEL_PROMPT_DOSYALARI,
                         MODEL_PROMPT_PROFILLERI, SEMA, DUAL_UZUNLUK_TOKEN,
                         DUAL_UZUNLUK_MAX, VIDEO_UZUNLUK_TOKEN,
@@ -330,7 +348,7 @@ def _profil_ayar_varsayilanlari(profile=None):
         os.path.basename(config.get("model") or "")))
     qwen = "qwen" in identity.casefold()
     mtp = bool(config.get("mtp") or config.get("mtp_embedded"))
-    return {
+    defaults = {
         "gpu_layers": "auto" if qwen else config.get("gpu_layers", "auto"),
         "context": 8192 if qwen else int(config.get("context") or 8192),
         "threads": 8,
@@ -350,6 +368,45 @@ def _profil_ayar_varsayilanlari(profile=None):
         "reasoning_budget": 160,
         "mtp_draft_tokens": 2 if qwen and mtp else 3,
     }
+    if is_colab_mode():
+        hw_fn = detect_hardware
+        if hw_fn is _ORIG_DETECT_HARDWARE and _hardware_mod is not None:
+            hw_fn = getattr(_hardware_mod, "detect_hardware", hw_fn)
+        try:
+            hw = hw_fn() if hw_fn is not None else None
+        except Exception:
+            hw = None
+        hw_llm = dict(getattr(hw, "llm_defaults", None) or {})
+        tier = str(getattr(hw, "tier", "") or "")
+        vram_mb = int(getattr(hw, "vram_total_mb", 0) or 0)
+        if hw_llm:
+            if "threads" in hw_llm:
+                defaults["threads"] = max(1, int(hw_llm["threads"]))
+            if "batch" in hw_llm:
+                defaults["batch"] = max(128, int(hw_llm["batch"]))
+            if "ubatch" in hw_llm:
+                defaults["ubatch"] = max(128, min(defaults["batch"], int(hw_llm["ubatch"])))
+            if hw_llm.get("cache_type_k"):
+                defaults["cache_type_k"] = str(hw_llm["cache_type_k"])
+            if hw_llm.get("cache_type_v"):
+                defaults["cache_type_v"] = str(hw_llm["cache_type_v"])
+            if "flash_attn" in hw_llm:
+                fa = hw_llm["flash_attn"]
+                defaults["flash_attn"] = ("on" if fa else "off") if isinstance(fa, bool) else str(fa)
+            if hw_llm.get("context"):
+                hw_ctx = int(hw_llm["context"])
+                if tier in ("t4", "cpu") or (0 < vram_mb < 20000):
+                    defaults["context"] = min(defaults["context"], hw_ctx)
+                else:
+                    defaults["context"] = hw_ctx
+            if tier == "t4" or (tier == "generic_gpu" and 0 < vram_mb < 20000):
+                defaults["gpu_layers"] = "auto"
+            elif "gpu_layers" in hw_llm:
+                defaults["gpu_layers"] = hw_llm["gpu_layers"]
+            if qwen:
+                defaults["cache_type_k"] = "q8_0"
+                defaults["cache_type_v"] = "q8_0"
+    return defaults
 
 
 def ayarlarini_uygula(settings, profile=None):

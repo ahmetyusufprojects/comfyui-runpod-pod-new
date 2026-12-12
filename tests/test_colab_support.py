@@ -286,7 +286,10 @@ def test_colab_launch_helpers_and_notebook_structure(monkeypatch, tmp_path):
     assert notebook["cells"][0]["cell_type"] == "code"
     source = "".join(notebook["cells"][0]["source"])
     assert "drive.mount" in source
-    assert "runpod/gallery-first" in source
+    assert 'BRANCH = "colab"' in source
+    assert "DRIVE_DIR" in source and "@param" in source
+    assert "TUNNEL_MODE" in source
+    assert "PERSIST_MODELS" in source
     assert "launch.py" in source
 
 
@@ -584,6 +587,7 @@ def test_colab_proxy_survives_public_tunnel_429_and_ssh_failure(monkeypatch):
         lambda *_a, **_kw: (_ for _ in ()).throw(
             launch.CloudflaredRateLimitError("status 429: Tunnelstore request failed")
         ),
+        raising=False,
     )
     monkeypatch.setattr(
         launch,
@@ -787,6 +791,7 @@ def test_storage_status_reports_volume_and_flex_flags(monkeypatch, tmp_path):
     assert unmounted == {
         "storage_mode": "ephemeral",
         "storage_persistent": False,
+        "platform": "local",
         "volume_attached": False,
         "volume_label": "Google Drive",
         "backup_dir_available": False,
@@ -800,6 +805,7 @@ def test_storage_status_reports_volume_and_flex_flags(monkeypatch, tmp_path):
     assert unkeyed == {
         "storage_mode": "ephemeral",
         "storage_persistent": False,
+        "platform": "local",
         "volume_attached": True,
         "volume_label": "Google Drive",
         "backup_dir_available": True,
@@ -815,6 +821,7 @@ def test_storage_status_reports_volume_and_flex_flags(monkeypatch, tmp_path):
     assert keyed == {
         "storage_mode": "persistent",
         "storage_persistent": True,
+        "platform": "local",
         "volume_attached": True,
         "volume_label": "Google Drive",
         "backup_dir_available": True,
@@ -1522,4 +1529,264 @@ def test_drive_files_and_restore_drive_file_routes(monkeypatch, tmp_path):
     assert import_calls[0]["bytes"] == b"drive-encrypted-archive"
     assert checkpoint_calls == ["checkpoint"]
     assert len(volume_backups.list_backups()["backups"]) == 1
+
+
+def test_colab_launch_drive_autodetect_nonblocking_flex_and_env(monkeypatch, tmp_path, capsys):
+    from colab import launch
+
+    mydrive = tmp_path / "drive" / "MyDrive"
+    mydrive.mkdir(parents=True)
+
+    # 1. Default to MoodyWebUI_Colab when neither directory exists.
+    assert launch.resolve_drive_volume_mount({}, mydrive_path=mydrive) == mydrive / "MoodyWebUI_Colab"
+
+    # 2. Reuse legacy MoodyWebUI when it already contains models/, backups/, or flex/.
+    legacy = mydrive / "MoodyWebUI"
+    (legacy / "models").mkdir(parents=True)
+    assert launch.resolve_drive_volume_mount({}, mydrive_path=mydrive) == legacy
+    assert "MoodyWebUI" in capsys.readouterr().out
+
+    # 3. Prefer MoodyWebUI_Colab once it exists.
+    colab_dir = mydrive / "MoodyWebUI_Colab"
+    colab_dir.mkdir(parents=True)
+    assert launch.resolve_drive_volume_mount({}, mydrive_path=mydrive) == colab_dir
+
+    # 4. Explicit COLAB_DRIVE_DIR / POD_VOLUME_MOUNT overrides win (ignoring 'auto').
+    assert launch.resolve_drive_volume_mount({"COLAB_DRIVE_DIR": "auto"}, mydrive_path=mydrive) == colab_dir
+    assert (
+        launch.resolve_drive_volume_mount({"COLAB_DRIVE_DIR": str(tmp_path / "custom")}, mydrive_path=mydrive)
+        == tmp_path / "custom"
+    )
+    assert (
+        launch.resolve_drive_volume_mount({"COLAB_DRIVE_DIR": "NamedDrive"}, mydrive_path=mydrive)
+        == mydrive / "NamedDrive"
+    )
+    assert (
+        launch.resolve_drive_volume_mount({"POD_VOLUME_MOUNT": str(tmp_path / "explicit")}, mydrive_path=mydrive)
+        == tmp_path / "explicit"
+    )
+
+    # 5. build_server_env sets WEBUI_COLAB=1 alongside WEBUI_RUNPOD=1.
+    env = launch.build_server_env(
+        uv_bin=tmp_path / "uv",
+        allowed_origins="proxy-8189.colab.googleusercontent.com",
+        base_env={"POD_VOLUME_MOUNT": str(colab_dir)},
+    )
+    assert env["WEBUI_COLAB"] == "1"
+    assert env["WEBUI_RUNPOD"] == "1"
+
+    # 6. Non-blocking Flex startup: never prompts when no flex/*.tar.gpg exists.
+    monkeypatch.setattr(launch, "_can_prompt_interactively", lambda _env=None: True)
+    prompt_calls: list[str] = []
+    monkeypatch.setattr(launch.getpass, "getpass", lambda prompt="": prompt_calls.append(prompt) or "entered-key")
+
+    clean_env = {"POD_VOLUME_MOUNT": str(colab_dir)}
+    launch.resolve_secrets(clean_env)
+    assert prompt_calls == []
+    assert clean_env["POD_ALLOW_EPHEMERAL_DATA"] == "1"
+    out = capsys.readouterr().out
+    assert "Google Drive yedekleri ve Drive modelleri etkin" in out
+    assert "UYARI" not in out
+
+    # Prompts when COLAB_PROMPT_FLEX_KEY=1 is explicitly set.
+    explicit_prompt_env = {"POD_VOLUME_MOUNT": str(colab_dir), "COLAB_PROMPT_FLEX_KEY": "1"}
+    launch.resolve_secrets(explicit_prompt_env)
+    assert len(prompt_calls) == 1
+    assert explicit_prompt_env["POD_FLEX_ENCRYPTION_KEY"] == "entered-key"
+    assert explicit_prompt_env["POD_ALLOW_EPHEMERAL_DATA"] == "0"
+
+    # Prompts when flex/*.tar.gpg exists and COLAB_NONINTERACTIVE != "1".
+    prompt_calls.clear()
+    (colab_dir / "flex").mkdir(parents=True)
+    (colab_dir / "flex" / "snap.tar.gpg").write_bytes(b"enc")
+    snap_env = {"POD_VOLUME_MOUNT": str(colab_dir)}
+    launch.resolve_secrets(snap_env)
+    assert len(prompt_calls) == 1
+    assert snap_env["POD_FLEX_ENCRYPTION_KEY"] == "entered-key"
+
+    # Does NOT prompt when COLAB_NONINTERACTIVE == "1" even with snapshots.
+    prompt_calls.clear()
+    nonint_env = {"POD_VOLUME_MOUNT": str(colab_dir), "COLAB_NONINTERACTIVE": "1"}
+    launch.resolve_secrets(nonint_env)
+    assert prompt_calls == []
+    assert nonint_env["POD_ALLOW_EPHEMERAL_DATA"] == "1"
+
+
+def test_colab_launch_aria2_restart_marker_and_shutdown_sync(monkeypatch, tmp_path):
+    from colab import launch
+
+    # aria2 is installed when aria2c binary is missing.
+    commands: list[list[str]] = []
+    monkeypatch.setattr(launch.shutil, "which", lambda name: None if name == "aria2c" else f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        launch.subprocess,
+        "run",
+        lambda cmd, **kw: commands.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+    launch.ensure_system_packages()
+    assert "aria2" in commands[1]
+
+    # consume_restart_marker handles restart vs update + git pull.
+    restart_file = tmp_path / "colab-restart.json"
+    volume_mount = tmp_path / "drive"
+    assert launch.consume_restart_marker(restart_file, volume_mount=volume_mount) is False
+
+    restart_file.write_text(json.dumps({"action": "restart"}), encoding="utf-8")
+    git_calls: list[list[str]] = []
+    frontend_calls: list[Path] = []
+    monkeypatch.setattr(
+        launch,
+        "_run_checked",
+        lambda cmd, **_kw: git_calls.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+    monkeypatch.setattr(launch, "ensure_frontend_dist", lambda mount: frontend_calls.append(mount))
+    assert launch.consume_restart_marker(restart_file, volume_mount=volume_mount) is True
+    assert not restart_file.exists()
+    assert git_calls == []
+    assert frontend_calls == []
+
+    restart_file.write_text(json.dumps({"action": "update"}), encoding="utf-8")
+    assert launch.consume_restart_marker(restart_file, volume_mount=volume_mount, repo_root=tmp_path) is True
+    assert not restart_file.exists()
+    assert git_calls == [["git", "-C", str(tmp_path), "pull", "--ff-only", "origin", "colab"]]
+    assert frontend_calls == [volume_mount]
+
+    # _shutdown_gracefully calls os.sync() after terminating server and tunnels.
+    synced: list[bool] = []
+    monkeypatch.setattr(launch.os, "sync", lambda: synced.append(True), raising=False)
+    launch._shutdown_gracefully(None, [])
+    assert synced == [True]
+
+    banner = launch.format_hardware_banner(
+        SimpleNamespace(tier="t4", gpu_name="Tesla T4", vram_total_mb=15109, ram_total_mb=13004, ssd_free_mb=81920),
+        volume_mount,
+    )
+    assert "T4 (Tesla T4)" in banner
+    assert "VRAM" in banner
+    assert str(volume_mount) in banner
+
+
+def test_r2_backups_status_returns_neutral_message_on_colab(monkeypatch):
+    import r2_backups
+
+    for key in ("R2_ENDPOINT", "R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+        monkeypatch.delenv(key, raising=False)
+
+    monkeypatch.setenv("WEBUI_COLAB", "1")
+    colab_status = r2_backups.status()
+    assert colab_status["enabled"] is False
+    assert colab_status["configured"] is False
+    assert colab_status["connected"] is False
+    assert colab_status["message"] == "İsteğe bağlı (Google Drive aktif)"
+
+    monkeypatch.delenv("WEBUI_COLAB", raising=False)
+    try:
+        r2_backups.status()
+    except r2_backups.R2Error as exc:
+        assert "RunPod Secret ayarları eksik" in str(exc)
+    else:
+        raise AssertionError("Expected R2Error on RunPod when secrets are missing")
+
+
+def test_app_update_colab_check_and_restart_marker(monkeypatch, tmp_path):
+    import app_update
+    from colab import launch
+
+    monkeypatch.setenv("WEBUI_COLAB", "1")
+    monkeypatch.setenv("POD_RUNTIME_ROOT", str(tmp_path))
+    monkeypatch.delenv("COLAB_BRANCH", raising=False)
+
+    assert app_update.image_channel() == "colab"
+
+    marker = app_update.write_colab_restart_marker(action="update", runtime_root=tmp_path)
+    assert marker == tmp_path / "colab-restart.json"
+    assert marker.is_file()
+
+    git_calls: list[list[str]] = []
+    frontend_calls: list[Path] = []
+    monkeypatch.setattr(
+        launch,
+        "_run_checked",
+        lambda cmd, **_kw: git_calls.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+    monkeypatch.setattr(launch, "ensure_frontend_dist", lambda mount: frontend_calls.append(mount))
+    volume_mount = tmp_path / "drive"
+    assert launch.consume_restart_marker(marker, volume_mount=volume_mount, repo_root=tmp_path) is True
+    assert git_calls == [["git", "-C", str(tmp_path), "pull", "--ff-only", "origin", "colab"]]
+    assert frontend_calls == [volume_mount]
+
+    monkeypatch.setattr(
+        app_update,
+        "check_colab_update",
+        lambda branch=None: {
+            "branch": branch or "colab",
+            "current_commit": "a" * 40,
+            "remote_commit": "b" * 40,
+            "update_available": True,
+        },
+    )
+    assert app_update.prepare() == "b" * 40
+
+
+def test_setup_routes_expose_platform_hardware_and_drive_sync(monkeypatch):
+    import server
+    from api.legacy_setup_routes import handle_setup_get
+    import urllib.parse
+
+    fake_hw = {
+        "tier": "t4",
+        "gpu_name": "Tesla T4",
+        "vram_total_mb": 15360,
+        "ram_total_mb": 13004,
+        "ssd_free_mb": 81920,
+        "recommended_groups": ["z_image"],
+        "warning_groups": {},
+    }
+    monkeypatch.setenv("WEBUI_COLAB", "1")
+    monkeypatch.setenv("WEBUI_RUNPOD", "1")
+    monkeypatch.setattr(server, "RUNPOD_MODE", True)
+    monkeypatch.setattr(server, "_last_drive_sync", "2026-12-12T18:00:00Z")
+    monkeypatch.setattr(server, "_hardware_summary_safe", lambda: fake_hw)
+    monkeypatch.setattr(
+        server,
+        "pod_setup",
+        SimpleNamespace(
+            is_ready=lambda: True,
+            storage_status=lambda: {
+                "storage_mode": "drive_manual",
+                "storage_persistent": False,
+                "platform": "colab",
+                "volume_attached": True,
+                "volume_label": "Google Drive",
+                "backup_dir_available": True,
+                "backup_dir": "/content/drive/MyDrive/MoodyWebUI_Colab/backups",
+                "flex_configured": False,
+                "flex_key_missing": False,
+            },
+            status=lambda: {"gruplar": [], "aktif": None, "sirada": [], "ilerleme": {}, "hazir": True},
+        ),
+        raising=False,
+    )
+
+    code, state = server._setup_health_state()
+    assert code == 200
+    assert state["platform"] == "colab"
+    assert state["hardware"] == fake_hw
+    assert state["last_drive_sync"] == "2026-12-12T18:00:00Z"
+
+    main_code, main_state = server._main_health_state()
+    assert main_code == 200
+    assert main_state["platform"] == "colab"
+    assert main_state["hardware"] == fake_hw
+    assert main_state["last_drive_sync"] == "2026-12-12T18:00:00Z"
+
+    handler, sent = _make_handler(8192, {})
+    handler._setup_yetkili = lambda: True
+    handle_setup_get(handler, urllib.parse.urlparse("/api/pod-kurulum"), server)
+    assert sent[0][0] == 200
+    body = json.loads(sent[0][1].decode("utf-8"))
+    assert body["platform"] == "colab"
+    assert body["hardware"] == fake_hw
+    assert body["last_drive_sync"] == "2026-12-12T18:00:00Z"
+
 

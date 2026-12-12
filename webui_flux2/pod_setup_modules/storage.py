@@ -6,6 +6,11 @@ Shared runtime state and public compatibility API live in pod_setup.
 import re
 import pod_setup as _ctx
 
+try:
+    from runtime_env import is_colab_mode, platform_name
+except ImportError:
+    from ..runtime_env import is_colab_mode, platform_name
+
 _BACKUP_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 
 def prepare_data(data_root, accounts):
@@ -51,7 +56,12 @@ def prepare_data(data_root, accounts):
         else:
             print("Kalıcı volume bağlı değil; kullanıcı verileri ve genel ayarlar container diskinde.",
                   flush=True)
-    _ctx._storage_mode = "persistent" if _ctx._flex is not None else "ephemeral"
+    if _ctx._flex is not None:
+        _ctx._storage_mode = "persistent"
+    elif is_colab_mode() and volume_attached:
+        _ctx._storage_mode = "drive_manual"
+    else:
+        _ctx._storage_mode = "ephemeral"
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     _ctx._data_lock = (target / ".webui.lock").open("a")
     _ctx.fcntl.flock(_ctx._data_lock, _ctx.fcntl.LOCK_EX | _ctx.fcntl.LOCK_NB)
@@ -152,9 +162,19 @@ def storage_status():
             backup_dir = str(candidate)
             backup_dir_available = True
 
+    storage_mode = _ctx._storage_mode
+    if (
+        is_colab_mode()
+        and volume_attached
+        and not flex_configured
+        and storage_mode in ("ephemeral", "unknown", "")
+    ):
+        storage_mode = "drive_manual"
+
     return {
-        "storage_mode": _ctx._storage_mode,
-        "storage_persistent": _ctx._storage_mode == "persistent",
+        "storage_mode": storage_mode,
+        "storage_persistent": storage_mode == "persistent",
+        "platform": platform_name(),
         "volume_attached": volume_attached,
         "volume_label": volume_label,
         "backup_dir_available": backup_dir_available,
