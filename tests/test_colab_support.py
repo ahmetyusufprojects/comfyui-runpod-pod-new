@@ -1720,6 +1720,22 @@ def test_app_update_colab_check_and_restart_marker(monkeypatch, tmp_path):
     assert launch.consume_restart_marker(marker, volume_mount=volume_mount, repo_root=tmp_path) is True
     assert git_calls == [["git", "-C", str(tmp_path), "pull", "--ff-only", "origin", "colab"]]
     assert frontend_calls == [volume_mount]
+    result_file = tmp_path / "app-update" / "result.json"
+    assert result_file.is_file()
+    assert json.loads(result_file.read_text(encoding="utf-8"))["status"] == "ready"
+
+    # When git pull fails, consume_restart_marker still returns True to keep the Colab session alive
+    # and records the error in result.json for the 8192 UI.
+    marker2 = app_update.write_colab_restart_marker(action="update", runtime_root=tmp_path)
+    monkeypatch.setattr(
+        launch,
+        "_run_checked",
+        lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.CalledProcessError(1, ["git", "pull"])),
+    )
+    assert launch.consume_restart_marker(marker2, volume_mount=volume_mount, repo_root=tmp_path) is True
+    err_payload = json.loads(result_file.read_text(encoding="utf-8"))
+    assert err_payload["status"] == "error"
+    assert "git pull" in err_payload["message"]
 
     monkeypatch.setattr(
         app_update,
@@ -1732,6 +1748,68 @@ def test_app_update_colab_check_and_restart_marker(monkeypatch, tmp_path):
         },
     )
     assert app_update.prepare() == "b" * 40
+
+
+def test_colab_app_update_worker_restarts_comfy_and_writes_marker(monkeypatch, tmp_path):
+    import app_update
+    import server
+    import signal
+
+    monkeypatch.setenv("WEBUI_COLAB", "1")
+    monkeypatch.setenv("POD_RUNTIME_ROOT", str(tmp_path))
+    update_root = tmp_path / "app-update"
+    monkeypatch.setattr(app_update, "ROOT", update_root)
+    monkeypatch.setattr(server, "app_update", app_update, raising=False)
+    monkeypatch.setattr(server, "is_colab_mode", lambda: True)
+    monkeypatch.setattr(app_update, "prepare", lambda: "c" * 40)
+
+    closed: list[bool] = []
+    monkeypatch.setattr(server, "duzgun_kapat", lambda: closed.append(True))
+
+    class FakeComfyProc:
+        def __init__(self):
+            self.terminated = False
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            return 0
+
+    fake_comfy = FakeComfyProc()
+    fake_pod_setup = SimpleNamespace(
+        _comfy_process=fake_comfy,
+        _lock=threading.Lock(),
+        _active=None,
+        _queue=[],
+    )
+    monkeypatch.setattr(server, "pod_setup", fake_pod_setup, raising=False)
+    monkeypatch.setattr(server, "_kapatma_istegi", threading.Event())
+    monkeypatch.setattr(server, "_app_update_state", {"status": "idle"})
+    monkeypatch.setattr(server, "_kuyruk_calismasi", False)
+    monkeypatch.setattr(server, "_ceviri_calismasi", False)
+    monkeypatch.setattr(server, "_kuyruk", [])
+    monkeypatch.setattr(server, "_ceviri_kuyrugu", [])
+
+    signals: list[tuple[int, int]] = []
+    monkeypatch.setattr(server.os, "kill", lambda pid, sig: signals.append((pid, sig)))
+
+    assert server._app_update_lock.acquire(blocking=False)
+    server._app_update_worker()
+
+    assert server._app_update_state.get("status") == "restarting", server._app_update_state
+    assert closed == [True]
+    assert fake_comfy.terminated is True
+    assert (update_root / "restart-comfy").read_text(encoding="ascii") == "1"
+    marker = tmp_path / "colab-restart.json"
+    assert marker.is_file()
+    marker_data = json.loads(marker.read_text(encoding="utf-8"))
+    assert marker_data["action"] == "update"
+    assert marker_data["branch"] == "colab"
+    assert signals == [(server.os.getpid(), signal.SIGTERM)]
 
 
 def test_setup_routes_expose_platform_hardware_and_drive_sync(monkeypatch):

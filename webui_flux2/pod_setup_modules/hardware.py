@@ -156,15 +156,26 @@ def _build_comfy_flags(tier: str, vram_total_mb: int, ram_total_mb: int) -> tupl
         return "", []
     low_system_ram = 0 < ram_total_mb < 20480
     if tier == "t4":
-        # T4 (15 GB VRAM / ~12.7 GB RAM): use ComfyUI's DynamicVRAM instead of --lowvram
-        # so the GPU uses ~14 GB VRAM dynamically rather than spilling half the model to RAM.
-        return "", ["--enable-dynamic-vram", "--reserve-vram", "1.0", "--cache-none", "--fp16-vae"]
+        # T4 (15 GB VRAM / ~12.7 GB RAM, Turing sm_75): use DynamicVRAM instead of --lowvram
+        # and force FP16 Tensor Cores + fp16_accumulation (no native BF16/FP8 hardware).
+        return "", [
+            "--enable-dynamic-vram",
+            "--reserve-vram",
+            "1.0",
+            "--cache-none",
+            "--fp16-unet",
+            "--fp16-text-enc",
+            "--fp16-vae",
+            "--fast",
+            "fp16_accumulation",
+        ]
     if tier == "l4":
         args = (
             ["--enable-dynamic-vram", "--reserve-vram", "1.0", "--cache-none", "--fp16-vae"]
             if low_system_ram
             else ["--enable-dynamic-vram", "--reserve-vram", "1.0", "--cache-lru", "2"]
         )
+        args.extend(["--fast", "fp16_accumulation", "fp8_matrix_mult"])
         return "", args
     if tier == "a100":
         args = (

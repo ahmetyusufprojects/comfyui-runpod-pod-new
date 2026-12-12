@@ -847,9 +847,17 @@ async function refresh() {
     const info=await api('/api/pod-kurulum'); draw(info);
     try {
       const update=await api('/api/app-update');
-      const channel=update.kanal==='beta'?'beta':'stable';
-      $('updateChannel').textContent=`Güncelleme kanalı: ${channel}`;
-      $('updateApp').textContent=`${channel==='beta'?'Beta':'Stable'} sürümünü güncelle`;
+      if(isColab){
+        const branch=update.kanal||'colab';
+        $('updateChannel').textContent=`Güncelleme dalı: ${branch}`;
+        $('updateApp').textContent='Güncelle';
+        if($('updateAppDesc')) $('updateAppDesc').textContent='Colab oturumunu ve tünelleri kapatmadan en son güncellemeleri çeker; sunucuyu ve ComfyUI’yi yerinde yeniden başlatır. İndirilen modeller korunur.';
+      }else{
+        const channel=update.kanal==='beta'?'beta':'stable';
+        $('updateChannel').textContent=`Güncelleme kanalı: ${channel}`;
+        $('updateApp').textContent=`${channel==='beta'?'Beta':'Stable'} sürümünü güncelle`;
+        if($('updateAppDesc')) $('updateAppDesc').textContent='Güncelleme, bu Pod’un stable veya beta kanalındaki en son başarılı imaj sürümünü alır. İndirilen modeller korunur; taban sistem değişmişse yeni Pod gerekir.';
+      }
     } catch(_) {}
   } catch(error) {
     $('connection').textContent='Bağlantı yeniden deneniyor';
@@ -947,11 +955,11 @@ $('updateApp').addEventListener('click',async()=>{
       try{
         const state=await api('/api/app-update');
         if(state.status==='error') throw new Error(state.message||'Güncelleme başarısız.');
-        if(state.status==='ready'){ status.textContent='Güncelleme tamamlandı. Sayfa yenileniyor…'; location.reload(); return; }
+        if(state.status==='ready'||(disconnected&&state.status==='idle')){ status.textContent='Güncelleme tamamlandı. Sayfa yenileniyor…'; location.reload(); return; }
         if(state.status==='restarting') status.textContent='Kasalar mühürlendi; uygulama yeniden açılıyor…';
       }catch(error){
         if(error.status===401 && disconnected){ location.reload(); return; }
-        if(error.status || error.message==='Failed to fetch'){ disconnected=true; status.textContent='Uygulama yeniden açılıyor…'; continue; }
+        if(error.status || error.name==='TypeError' || error.message==='Failed to fetch'){ disconnected=true; status.textContent='Uygulama yeniden açılıyor…'; continue; }
         throw error;
       }
     }

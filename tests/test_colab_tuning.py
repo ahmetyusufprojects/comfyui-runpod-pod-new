@@ -88,12 +88,22 @@ def test_launch_comfy_colab_tiers_and_cpu_error(monkeypatch, tmp_path):
 
     monkeypatch.setattr(ctx.subprocess, "Popen", fake_popen)
 
-    # T4: DynamicVRAM (no --lowvram), --reserve-vram 1.0, --cache-none, --fp16-vae, expandable_segments:True
+    # T4: DynamicVRAM (no --lowvram), FP16 Tensor Core flags + fp16_accumulation (no fp8_matrix_mult)
     t4 = _make_profile(
         "t4",
         15109,
         "",
-        ["--enable-dynamic-vram", "--reserve-vram", "1.0", "--cache-none", "--fp16-vae"],
+        [
+            "--enable-dynamic-vram",
+            "--reserve-vram",
+            "1.0",
+            "--cache-none",
+            "--fp16-unet",
+            "--fp16-text-enc",
+            "--fp16-vae",
+            "--fast",
+            "fp16_accumulation",
+        ],
         {"context": 4096, "threads": 2, "batch": 512, "ubatch": 256, "cache_type_k": "q8_0", "cache_type_v": "q8_0"},
     )
     monkeypatch.setattr(installer, "detect_hardware", lambda: t4)
@@ -103,16 +113,20 @@ def test_launch_comfy_colab_tiers_and_cpu_error(monkeypatch, tmp_path):
     assert "--lowvram" not in t4_cmd
     assert "--enable-dynamic-vram" in t4_cmd
     assert "--cache-none" in t4_cmd
+    assert "--fp16-unet" in t4_cmd
+    assert "--fp16-text-enc" in t4_cmd
     assert "--fp16-vae" in t4_cmd
+    assert "--fast" in t4_cmd and "fp16_accumulation" in t4_cmd
+    assert "fp8_matrix_mult" not in t4_cmd
     assert "--reserve-vram" in t4_cmd and "1.0" in t4_cmd
     assert t4_env is not None and t4_env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
 
-    # L4: DynamicVRAM (no invalid --normalvram)
+    # L4: DynamicVRAM (no invalid --normalvram) + Ada fp16_accumulation & fp8_matrix_mult
     l4 = _make_profile(
         "l4",
         23034,
         "",
-        ["--enable-dynamic-vram", "--reserve-vram", "1.0", "--cache-lru", "2"],
+        ["--enable-dynamic-vram", "--reserve-vram", "1.0", "--cache-lru", "2", "--fast", "fp16_accumulation", "fp8_matrix_mult"],
         {"context": 8192, "threads": 8, "batch": 1024, "ubatch": 512, "cache_type_k": "q8_0", "cache_type_v": "q8_0"},
     )
     monkeypatch.setattr(installer, "detect_hardware", lambda: l4)
@@ -122,6 +136,7 @@ def test_launch_comfy_colab_tiers_and_cpu_error(monkeypatch, tmp_path):
     assert "--normalvram" not in l4_cmd
     assert "--enable-dynamic-vram" in l4_cmd
     assert "--cache-lru" in l4_cmd
+    assert "--fast" in l4_cmd and "fp16_accumulation" in l4_cmd and "fp8_matrix_mult" in l4_cmd
 
     # A100: --highvram
     a100 = _make_profile(

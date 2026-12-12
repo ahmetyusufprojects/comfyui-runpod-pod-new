@@ -1285,6 +1285,7 @@ def consume_restart_marker(
 
     if wants_update:
         print(f"[colab] Uygulama güncelleniyor (git pull --ff-only origin {branch})...", flush=True)
+        update_result: dict[str, str] = {"status": "ready", "kanal": branch}
         try:
             _run_checked(
                 ["git", "-C", str(repo_root), "pull", "--ff-only", "origin", branch],
@@ -1295,6 +1296,15 @@ def consume_restart_marker(
                 f"[colab] UYARI: git pull başarısız ({exc}); mevcut sürümle yeniden başlatılıyor.",
                 flush=True,
             )
+            update_result = {"status": "error", "kanal": branch, "message": f"git pull başarısız: {exc}"[:200]}
+        try:
+            result_dir = restart_file.parent / "app-update"
+            result_dir.mkdir(parents=True, exist_ok=True)
+            (result_dir / "result.json").write_text(
+                json.dumps(update_result, ensure_ascii=False), encoding="utf-8"
+            )
+        except OSError:
+            pass
         try:
             ensure_frontend_dist(volume_mount)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:

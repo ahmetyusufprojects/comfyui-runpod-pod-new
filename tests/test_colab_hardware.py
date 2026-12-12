@@ -133,7 +133,18 @@ def test_detect_hardware_t4(monkeypatch, tmp_path):
     assert profile.ssd_free_mb == 80 * 1024
     assert profile.drive_free_mb == 150 * 1024
     assert profile.comfy_vram_flag == ""
-    assert profile.comfy_extra_args == ["--enable-dynamic-vram", "--reserve-vram", "1.0", "--cache-none", "--fp16-vae"]
+    assert profile.comfy_extra_args == [
+        "--enable-dynamic-vram",
+        "--reserve-vram",
+        "1.0",
+        "--cache-none",
+        "--fp16-unet",
+        "--fp16-text-enc",
+        "--fp16-vae",
+        "--fast",
+        "fp16_accumulation",
+    ]
+    assert "fp8_matrix_mult" not in profile.comfy_extra_args
     assert profile.llm_defaults["default_model_group"] == "llm_4b"
     assert profile.llm_defaults["gpu_layers"] == "all"
     for blocked_group in ("video", "video_wan22", "llm_26b", "llm_qwen27b"):
@@ -164,7 +175,16 @@ def test_detect_hardware_l4(monkeypatch, tmp_path):
     assert profile.tier == "l4"
     assert profile.compute_cap == "8.9"
     assert profile.comfy_vram_flag == ""
-    assert profile.comfy_extra_args == ["--enable-dynamic-vram", "--reserve-vram", "1.0", "--cache-lru", "2"]
+    assert profile.comfy_extra_args == [
+        "--enable-dynamic-vram",
+        "--reserve-vram",
+        "1.0",
+        "--cache-lru",
+        "2",
+        "--fast",
+        "fp16_accumulation",
+        "fp8_matrix_mult",
+    ]
     assert profile.llm_defaults["default_model_group"] == "llm_26b"
     assert "llm_26b" in profile.recommended_groups
     assert "llm_26b" not in profile.warning_groups

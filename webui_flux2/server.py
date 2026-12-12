@@ -259,6 +259,7 @@ def _app_update_worker():
         duzgun_kapat()
         process = pod_setup._comfy_process
         if process is not None and process.poll() is None:
+            app_update.ROOT.mkdir(parents=True, exist_ok=True)
             (app_update.ROOT / 'restart-comfy').write_text('1', encoding='ascii')
             process.terminate()
             try:
