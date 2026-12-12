@@ -810,19 +810,25 @@ def handle_setup_post(self, parsed, runtime):
             self._send(409, '{"hata":"Güncelleme için uygulama kapanıyor."}')
             return
         req = self._json_oku()
+        action = req.get('islem') or req.get('action')
+        group_id = req.get('grup') if req.get('grup') is not None else req.get('group')
         try:
-            if req.get('islem') == 'iptal':
-                runtime.pod_setup.cancel(req.get('grup'))
-            elif req.get('islem') == 'duraklat':
-                runtime.pod_setup.pause(req.get('grup'))
-            elif req.get('islem') == 'devam':
-                runtime.pod_setup.start(req.get('grup'))
-            elif req.get('islem') == 'kaldir':
-                runtime.pod_setup.remove(req.get('grup'))
-            elif req.get('islem') == 'sira':
-                runtime.pod_setup.move(req.get('grup'), req.get('yon'))
+            if action == 'iptal':
+                runtime.pod_setup.cancel(group_id)
+            elif action == 'duraklat':
+                runtime.pod_setup.pause(group_id)
+            elif action == 'devam':
+                runtime.pod_setup.start(group_id)
+            elif action == 'kaldir':
+                runtime.pod_setup.remove(group_id)
+            elif action == 'sira':
+                runtime.pod_setup.move(group_id, req.get('yon'))
+            elif action == 'save_to_drive':
+                runtime.pod_setup.save_group_to_drive(group_id)
+            elif action == 'cancel_drive_sync':
+                runtime.pod_setup.cancel_drive_sync()
             else:
-                runtime.pod_setup.start(req.get('grup'))
+                runtime.pod_setup.start(group_id)
         except ValueError as exc:
             self._send(400, runtime.json.dumps({'hata': str(exc)}, ensure_ascii=False))
         except (OSError, RuntimeError) as exc:

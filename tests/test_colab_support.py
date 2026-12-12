@@ -1874,3 +1874,67 @@ def test_setup_routes_expose_platform_hardware_and_drive_sync(monkeypatch):
     assert body["last_drive_sync"] == "2026-12-12T18:00:00Z"
 
 
+def test_setup_post_route_handles_save_to_drive_and_cancel_drive_sync(monkeypatch):
+    import server
+    from api.legacy_setup_routes import handle_setup_post
+    import urllib.parse
+
+    calls = []
+
+    def fake_save_group_to_drive(group_id):
+        if group_id == "missing":
+            raise ValueError("Bilinmeyen model grubu: missing")
+        calls.append(("save_to_drive", group_id))
+        return {"group": group_id, "queued": ["m.safetensors"], "skipped": []}
+
+    def fake_cancel_drive_sync():
+        calls.append(("cancel_drive_sync", None))
+        return {"active": False, "waiting_for_downloads": False, "queued": []}
+
+    monkeypatch.setattr(
+        server,
+        "pod_setup",
+        SimpleNamespace(
+            is_ready=lambda: True,
+            save_group_to_drive=fake_save_group_to_drive,
+            cancel_drive_sync=fake_cancel_drive_sync,
+            status=lambda: {"gruplar": [], "aktif": None, "sirada": [], "ilerleme": {}, "hazir": True, "drive_sync": {"active": False}},
+        ),
+        raising=False,
+    )
+
+    # 1) UI-style {islem: "save_to_drive", grup: "zimage"}
+    h1, s1 = _make_handler(8192, {})
+    h1._setup_yetkili = lambda: True
+    h1._json_oku = lambda: {"islem": "save_to_drive", "grup": "zimage"}
+    handle_setup_post(h1, urllib.parse.urlparse("/api/pod-kurulum"), server)
+    assert s1[0][0] == 202
+
+    # 2) Action-style {action: "save_to_drive", group: "flux"}
+    h2, s2 = _make_handler(8192, {})
+    h2._setup_yetkili = lambda: True
+    h2._json_oku = lambda: {"action": "save_to_drive", "group": "flux"}
+    handle_setup_post(h2, urllib.parse.urlparse("/api/pod-kurulum"), server)
+    assert s2[0][0] == 202
+
+    # 3) cancel_drive_sync
+    h3, s3 = _make_handler(8192, {})
+    h3._setup_yetkili = lambda: True
+    h3._json_oku = lambda: {"action": "cancel_drive_sync"}
+    handle_setup_post(h3, urllib.parse.urlparse("/api/pod-kurulum"), server)
+    assert s3[0][0] == 202
+
+    # 4) ValueError returns 400
+    h4, s4 = _make_handler(8192, {})
+    h4._setup_yetkili = lambda: True
+    h4._json_oku = lambda: {"action": "save_to_drive", "group": "missing"}
+    handle_setup_post(h4, urllib.parse.urlparse("/api/pod-kurulum"), server)
+    assert s4[0][0] == 400
+
+    assert calls == [
+        ("save_to_drive", "zimage"),
+        ("save_to_drive", "flux"),
+        ("cancel_drive_sync", None),
+    ]
+
+

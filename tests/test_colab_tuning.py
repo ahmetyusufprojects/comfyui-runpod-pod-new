@@ -769,6 +769,7 @@ def test_colab_remote_download_local_ssd_and_background_drive_sync(monkeypatch, 
     monkeypatch.setenv("WEBUI_COLAB", "1")
     monkeypatch.setenv("PERSIST_MODELS_ON_DRIVE", "1")
     monkeypatch.setenv("COLAB_DRIVE_MODELS_DIR", str(drive_models))
+    monkeypatch.delenv("COLAB_AUTO_SYNC_MODELS_TO_DRIVE", raising=False)
     monkeypatch.setattr(downloads.shutil, "which", lambda _name: None)
 
     payload = b"remote-downloaded-to-ssd-payload"
@@ -809,14 +810,24 @@ def test_colab_remote_download_local_ssd_and_background_drive_sync(monkeypatch, 
 
     monkeypatch.setattr(ctx.subprocess, "Popen", fake_popen)
 
+    # 1) Default (COLAB_AUTO_SYNC_MODELS_TO_DRIVE unset / "0"): does NOT auto-trigger Drive sync
     downloads._model(file_spec, threading.Event(), "lora")
 
     local_file = local_models / "loras" / "remote_lora.safetensors"
     assert local_file.read_bytes() == payload
     assert downloads._model_verified(local_file, file_spec) is True
-
-    # Wait briefly for background SSD -> Drive archive sync worker
     drive_file = drive_models / "loras" / "remote_lora.safetensors"
+    time.sleep(0.1)
+    assert not drive_file.exists()
+    assert downloads.drive_sync_status()["active"] is False
+
+    # 2) Explicit opt-in (COLAB_AUTO_SYNC_MODELS_TO_DRIVE="1"): auto-triggers background Drive sync
+    local_file.unlink()
+    downloads._verification_file(local_file).unlink(missing_ok=True)
+    monkeypatch.setenv("COLAB_AUTO_SYNC_MODELS_TO_DRIVE", "1")
+    downloads._model(file_spec, threading.Event(), "lora")
+
+    assert local_file.read_bytes() == payload
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         st = downloads.drive_sync_status()
@@ -827,6 +838,204 @@ def test_colab_remote_download_local_ssd_and_background_drive_sync(monkeypatch, 
     assert drive_file.read_bytes() == payload
     assert downloads._model_verified(drive_file, file_spec) is True
     assert not drive_file.with_name(drive_file.name + ".tmp").exists()
+
+
+def test_drive_sync_yields_while_downloads_busy_and_resumes(monkeypatch, tmp_path):
+    downloads, ctx, runtime, drive, _events = _load_downloads(monkeypatch, tmp_path)
+    local_models = runtime / "ComfyUI" / "models"
+    (local_models / "loras").mkdir(parents=True, exist_ok=True)
+    drive_models = drive / "models"
+    drive_models.mkdir(parents=True, exist_ok=True)
+    ctx.MODELS = local_models
+
+    monkeypatch.setenv("WEBUI_COLAB", "1")
+    monkeypatch.setenv("COLAB_DRIVE_MODELS_DIR", str(drive_models))
+
+    payload = b"yield-test-payload"
+    sha = hashlib.sha256(payload).hexdigest()
+    local_file = local_models / "loras" / "yield_lora.safetensors"
+    local_file.write_bytes(payload)
+    file_spec = {"dir": "loras", "name": "yield_lora.safetensors", "size": len(payload), "sha256": sha}
+    downloads._write_verification(local_file, file_spec)
+
+    # Simulate an active normal download
+    with ctx._lock:
+        ctx._active = "zimage"
+        ctx._queue = []
+
+    assert downloads._enqueue_drive_sync(local_file, file_spec) is True
+
+    drive_file = drive_models / "loras" / "yield_lora.safetensors"
+    deadline = time.monotonic() + 2.0
+    saw_waiting = False
+    while time.monotonic() < deadline:
+        st = downloads.drive_sync_status()
+        if st["waiting_for_downloads"]:
+            saw_waiting = True
+            break
+        time.sleep(0.02)
+
+    assert saw_waiting is True
+    assert not drive_file.exists()
+
+    # Release normal download -> Drive sync resumes and completes
+    with ctx._lock:
+        ctx._active = None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        st = downloads.drive_sync_status()
+        if drive_file.is_file() and not st["active"]:
+            break
+        time.sleep(0.05)
+
+    assert drive_file.read_bytes() == payload
+    assert downloads.drive_sync_status()["waiting_for_downloads"] is False
+
+
+def test_save_group_to_drive_ssd_copy_and_remote_download_and_cancel(monkeypatch, tmp_path):
+    downloads, ctx, runtime, drive, _events = _load_downloads(monkeypatch, tmp_path)
+    local_models = runtime / "ComfyUI" / "models"
+    (local_models / "diffusion_models").mkdir(parents=True, exist_ok=True)
+    drive_models = drive / "models"
+    drive_models.mkdir(parents=True, exist_ok=True)
+    ctx.MODELS = local_models
+
+    monkeypatch.setenv("WEBUI_COLAB", "1")
+    monkeypatch.setenv("COLAB_DRIVE_MODELS_DIR", str(drive_models))
+    monkeypatch.setattr(downloads.shutil, "which", lambda _name: None)
+
+    ssd_payload = b"ssd-model-bytes"
+    remote_payload = b"remote-direct-to-drive-bytes"
+    ssd_file = local_models / "diffusion_models" / "ssd_part.safetensors"
+    ssd_file.write_bytes(ssd_payload)
+    ssd_spec = {
+        "dir": "diffusion_models",
+        "name": "ssd_part.safetensors",
+        "size": len(ssd_payload),
+        "sha256": hashlib.sha256(ssd_payload).hexdigest(),
+    }
+    downloads._write_verification(ssd_file, ssd_spec)
+
+    remote_spec = {
+        "dir": "vae",
+        "name": "remote_vae.safetensors",
+        "source": "url",
+        "url": "https://example.invalid/remote_vae.safetensors",
+        "size": len(remote_payload),
+        "sha256": hashlib.sha256(remote_payload).hexdigest(),
+    }
+    ctx.CATALOG = {
+        "mixed_group": {
+            "enabled": True,
+            "engine": "comfy",
+            "label": "Mixed",
+            "files": [ssd_spec, remote_spec],
+        }
+    }
+
+    def fake_popen(cmd, stdin=None, stdout=None, stderr=None, cwd=None, start_new_session=True, env=None):
+        class FakeStdin:
+            def __init__(self):
+                self.buf = b""
+
+            def write(self, data):
+                self.buf += data
+
+            def close(self):
+                req = json.loads(self.buf.decode("utf-8"))
+                part = Path(req["part"])
+                part.parent.mkdir(parents=True, exist_ok=True)
+                part.write_bytes(remote_payload)
+
+        class FakeProc:
+            returncode = 0
+
+            def __init__(self):
+                self.stdin = FakeStdin()
+
+            def poll(self):
+                return 0
+
+        return FakeProc()
+
+    monkeypatch.setattr(ctx.subprocess, "Popen", fake_popen)
+
+    res = downloads.save_group_to_drive("mixed_group")
+    assert res["queued"] == ["ssd_part.safetensors", "remote_vae.safetensors"]
+    assert res["skipped"] == []
+
+    drive_ssd = drive_models / "diffusion_models" / "ssd_part.safetensors"
+    drive_remote = drive_models / "vae" / "remote_vae.safetensors"
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        st = downloads.drive_sync_status()
+        if drive_ssd.is_file() and drive_remote.is_file() and not st["active"]:
+            break
+        time.sleep(0.05)
+
+    assert drive_ssd.read_bytes() == ssd_payload
+    assert drive_remote.read_bytes() == remote_payload
+    assert downloads._model_verified(drive_remote, remote_spec) is True
+
+    # Calling again skips both verified Drive files
+    res2 = downloads.save_group_to_drive("mixed_group")
+    assert res2["queued"] == []
+    assert res2["skipped"] == ["ssd_part.safetensors", "remote_vae.safetensors"]
+
+    # Test cancel_drive_sync() cleans up .tmp file while download/copy is in flight
+    cancel_spec = {
+        "dir": "loras",
+        "name": "slow_cancel.safetensors",
+        "source": "url",
+        "url": "https://example.invalid/slow_cancel.safetensors",
+        "size": 100,
+    }
+    ctx.CATALOG["cancel_group"] = {"enabled": True, "engine": "comfy", "label": "Cancel", "files": [cancel_spec]}
+
+    started = threading.Event()
+    stopped = threading.Event()
+
+    def slow_popen(cmd, stdin=None, stdout=None, stderr=None, cwd=None, start_new_session=True, env=None):
+        class FakeStdin:
+            def __init__(self):
+                self.buf = b""
+
+            def write(self, data):
+                self.buf += data
+
+            def close(self):
+                req = json.loads(self.buf.decode("utf-8"))
+                part = Path(req["part"])
+                part.parent.mkdir(parents=True, exist_ok=True)
+                part.write_bytes(b"partial-tmp")
+                started.set()
+
+        class FakeProc:
+            returncode = -15
+
+            def __init__(self):
+                self.stdin = FakeStdin()
+
+            def poll(self):
+                return 0 if stopped.is_set() else None
+
+            def terminate(self):
+                stopped.set()
+
+        return FakeProc()
+
+    monkeypatch.setattr(ctx.subprocess, "Popen", slow_popen)
+    downloads.save_group_to_drive("cancel_group")
+    assert started.wait(timeout=2.0)
+
+    tmp_file = drive_models / "loras" / "slow_cancel.safetensors.tmp"
+    assert tmp_file.is_file()
+
+    st_after = downloads.cancel_drive_sync()
+    assert st_after["active"] is False
+    assert st_after["queued"] == []
+    assert not tmp_file.exists()
+    assert not (drive_models / "loras" / "slow_cancel.safetensors").exists()
 
 
 def test_colab_startup_auto_stage_priority_and_ssd_headroom_guard(monkeypatch, tmp_path):

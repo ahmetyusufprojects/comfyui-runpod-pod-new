@@ -55,8 +55,10 @@ _last_console_progress = {}
 _drive_sync_lock = threading.Lock()
 _drive_sync_queue = []
 _drive_sync_thread = None
+_drive_sync_cancel = threading.Event()
 _drive_sync_state = {
     "active": False,
+    "waiting_for_downloads": False,
     "queued": [],
     "current_name": None,
     "copied": 0,
@@ -180,6 +182,8 @@ from pod_setup_modules.downloads import (
     _valid_model,
     _verification_file,
     _write_verification,
+    cancel_drive_sync,
     drive_sync_status,
+    save_group_to_drive,
 )
 _validate_catalog()  # Validate schema-2 model catalog during startup.

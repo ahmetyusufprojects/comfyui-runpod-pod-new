@@ -1201,6 +1201,7 @@ def build_server_env(
         "WEBUI_SETUP_PASSWORDLESS": "1",
         "WEBUI_AUTO_DOWNLOAD": "0",
         "COLAB_AUTO_STAGE_DRIVE_MODELS": "1",
+        "COLAB_AUTO_SYNC_MODELS_TO_DRIVE": "0",
     }
     for key, value in defaults.items():
         env.setdefault(key, value)

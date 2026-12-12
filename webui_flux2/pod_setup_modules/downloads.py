@@ -24,8 +24,10 @@ _REAL_TIME_SLEEP = time.sleep
 _FALLBACK_SYNC_LOCK = threading.Lock()
 _FALLBACK_SYNC_QUEUE: list[dict] = []
 _FALLBACK_SYNC_THREAD: threading.Thread | None = None
+_FALLBACK_SYNC_CANCEL = threading.Event()
 _FALLBACK_SYNC_STATE: dict = {
     "active": False,
+    "waiting_for_downloads": False,
     "queued": [],
     "current_name": None,
     "copied": 0,
@@ -33,6 +35,10 @@ _FALLBACK_SYNC_STATE: dict = {
     "rate_mb_s": None,
     "error": None,
 }
+
+
+class _DriveSyncCancelled(Exception):
+    """Internal signal raised when Drive sync is cancelled."""
 
 
 def _which(binary: str) -> str | None:
@@ -104,17 +110,28 @@ def _sync_refs():
     lock = getattr(_ctx, "_drive_sync_lock", None)
     queue = getattr(_ctx, "_drive_sync_queue", None)
     state = getattr(_ctx, "_drive_sync_state", None)
+    cancel_event = getattr(_ctx, "_drive_sync_cancel", None)
     if lock is not None and queue is not None and state is not None:
-        return lock, queue, state
-    return _FALLBACK_SYNC_LOCK, _FALLBACK_SYNC_QUEUE, _FALLBACK_SYNC_STATE
+        return lock, queue, state, (cancel_event if cancel_event is not None else _FALLBACK_SYNC_CANCEL)
+    return _FALLBACK_SYNC_LOCK, _FALLBACK_SYNC_QUEUE, _FALLBACK_SYNC_STATE, _FALLBACK_SYNC_CANCEL
+
+
+def _downloads_busy() -> bool:
+    """Return True when normal model installation/download queue has active or queued work."""
+    lock = getattr(_ctx, "_lock", None)
+    if lock is not None:
+        with lock:
+            return bool(getattr(_ctx, "_active", None) or getattr(_ctx, "_queue", None))
+    return bool(getattr(_ctx, "_active", None) or getattr(_ctx, "_queue", None))
 
 
 def drive_sync_status() -> dict:
     """Return a snapshot of the background SSD -> Google Drive archive sync worker."""
-    lock, _queue, state = _sync_refs()
+    lock, _queue, state, _cancel = _sync_refs()
     with lock:
         return {
             "active": bool(state.get("active")),
+            "waiting_for_downloads": bool(state.get("waiting_for_downloads")),
             "queued": list(state.get("queued") or []),
             "current_name": state.get("current_name"),
             "copied": int(state.get("copied") or 0),
@@ -124,29 +141,366 @@ def drive_sync_status() -> dict:
         }
 
 
-def _drive_sync_worker() -> None:
+def _reset_sync_state(state: dict, *, keep_error: bool = False) -> None:
+    err = state.get("error") if keep_error else None
+    state["active"] = False
+    state["waiting_for_downloads"] = False
+    state["queued"] = []
+    state["current_name"] = None
+    state["copied"] = 0
+    state["total"] = 0
+    state["rate_mb_s"] = None
+    state["error"] = err
+    state.pop("_tmp_dest", None)
+
+
+def _clear_sync_thread() -> None:
     global _FALLBACK_SYNC_THREAD
-    lock, queue, state = _sync_refs()
+    if hasattr(_ctx, "_drive_sync_thread"):
+        _ctx._drive_sync_thread = None
+    else:
+        _FALLBACK_SYNC_THREAD = None
+
+
+def _wait_for_downloads_or_cancel(lock, state: dict, cancel_event: threading.Event, poll_interval: float = 0.2) -> bool:
+    """Yield until normal downloads finish or Drive sync is cancelled. Returns True if cancelled."""
+    while _downloads_busy():
+        with lock:
+            state["active"] = True
+            state["waiting_for_downloads"] = True
+            state["rate_mb_s"] = None
+        if cancel_event.wait(poll_interval):
+            return True
+    with lock:
+        state["waiting_for_downloads"] = False
+    return cancel_event.is_set()
+
+
+def _stop_drive_subprocess(proc) -> None:
+    stop_fn = getattr(_ctx, "_stop_process", None)
+    if callable(stop_fn):
+        try:
+            stop_fn(proc)
+        except Exception:
+            pass
+    if hasattr(proc, "poll") and proc.poll() is None and hasattr(proc, "terminate"):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+def _copy_to_drive(source: Path, dest: Path, file: dict, lock, state: dict, cancel_event: threading.Event) -> None:
+    if not source.is_file():
+        return
+    tmp_dest = dest.with_name(dest.name + ".tmp")
+    with lock:
+        state["_tmp_dest"] = str(tmp_dest)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        copied = 0
+        previous_copied = 0
+        last_report = time.monotonic()
+        with source.open("rb") as src_stream, tmp_dest.open("wb") as dst_stream:
+            while True:
+                if cancel_event.is_set():
+                    raise _DriveSyncCancelled()
+                if _downloads_busy():
+                    if _wait_for_downloads_or_cancel(lock, state, cancel_event):
+                        raise _DriveSyncCancelled()
+                    last_report = time.monotonic()
+                    previous_copied = copied
+                chunk = src_stream.read(_VERIFY_CHUNK_SIZE)
+                if not chunk:
+                    break
+                dst_stream.write(chunk)
+                copied += len(chunk)
+                now = time.monotonic()
+                if now - last_report >= 0.5:
+                    rate = max(0, copied - previous_copied) / max(now - last_report, 0.001) / (1024 * 1024)
+                    with lock:
+                        state["copied"] = copied
+                        state["rate_mb_s"] = round(rate, 2)
+                    last_report = now
+                    previous_copied = copied
+            dst_stream.flush()
+        if cancel_event.is_set():
+            raise _DriveSyncCancelled()
+        os.replace(tmp_dest, dest)
+        _write_verification(dest, file)
+        with lock:
+            state["copied"] = copied
+        _log_line(f"[pod-setup] Drive arşivine yedeklendi: {file['name']}")
+    except Exception:
+        tmp_dest.unlink(missing_ok=True)
+        raise
+    finally:
+        with lock:
+            state.pop("_tmp_dest", None)
+
+
+def _remote_source_spec(file: dict) -> tuple[str, dict[str, str] | None]:
+    source_type = file.get("source") or "hf"
+    if source_type == "civitai":
+        token = (_ctx.os.environ.get("CIVITAI_TOKEN") or "").strip()
+        if not token or token.startswith("{{"):
+            raise RuntimeError(_civitai_missing_token_message())
+        host = file.get("host", "civitai.com")
+        if host not in _ctx._CIVITAI_HOSTS:
+            host = "civitai.com"
+        if host.startswith("www."):
+            host = host[4:]
+        url = f"https://{host}/api/download/models/{int(file['version'])}"
+        return url, {"Authorization": f"Bearer {token}"}
+    if source_type == "url":
+        return str(file["url"]), None
+    token = (_ctx.os.environ.get("HF_TOKEN") or "").strip()
+    headers = {"Authorization": f"Bearer {token}"} if token and not token.startswith("{{") else None
+    return _hf_resolve_url(file), headers
+
+
+def _drive_aria2_download(
+    url: str,
+    tmp_dest: Path,
+    file: dict,
+    lock,
+    state: dict,
+    cancel_event: threading.Event,
+    headers: dict[str, str] | None = None,
+) -> bool:
+    aria2c_bin = _which("aria2c")
+    if not aria2c_bin or not is_colab_mode():
+        return False
+    tmp_dest.parent.mkdir(parents=True, exist_ok=True)
+    runtime_root = _runtime_root()
+    runtime_root.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        aria2c_bin, "-x", "4", "-s", "4", "-k", "16M",
+        "--continue=true", "--max-tries=6", "--retry-wait=5",
+        "--auto-file-renaming=false", "--allow-overwrite=true",
+        "--console-log-level=warn", "--summary-interval=0",
+        "-d", str(tmp_dest.parent), "-o", tmp_dest.name,
+    ]
+    for key, value in (headers or {}).items():
+        cmd.extend(["--header", f"{key}: {value}"])
+    cmd.append(url)
+
+    while True:
+        if cancel_event.is_set():
+            raise _DriveSyncCancelled()
+        if _downloads_busy():
+            if _wait_for_downloads_or_cancel(lock, state, cancel_event):
+                raise _DriveSyncCancelled()
+        previous_time = time.monotonic()
+        previous_size = tmp_dest.stat().st_size if tmp_dest.exists() else 0
+        process = None
+        yielded = False
+        try:
+            with (runtime_root / "setup.log").open("ab") as log:
+                process = _ctx.subprocess.Popen(
+                    cmd,
+                    stdin=_ctx.subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=_ctx.subprocess.STDOUT,
+                    cwd=runtime_root,
+                    start_new_session=True,
+                )
+                while process.poll() is None:
+                    if cancel_event.is_set():
+                        _stop_drive_subprocess(process)
+                        raise _DriveSyncCancelled()
+                    if _downloads_busy():
+                        _stop_drive_subprocess(process)
+                        yielded = True
+                        break
+                    cancel_event.wait(0.5)
+                    size = tmp_dest.stat().st_size if tmp_dest.exists() else 0
+                    now = time.monotonic()
+                    rate = max(0, size - previous_size) / max(now - previous_time, 0.001) / (1024 * 1024)
+                    with lock:
+                        state["copied"] = size
+                        state["rate_mb_s"] = round(rate, 2)
+                    previous_time, previous_size = now, size
+        except _DriveSyncCancelled:
+            raise
+        except OSError:
+            return False
+        if yielded:
+            continue
+        if cancel_event.is_set():
+            raise _DriveSyncCancelled()
+        if process is None or process.returncode != 0:
+            tmp_dest.with_name(tmp_dest.name + ".aria2").unlink(missing_ok=True)
+            return False
+        tmp_dest.with_name(tmp_dest.name + ".aria2").unlink(missing_ok=True)
+        return True
+
+
+def _drive_urllib_download(
+    url: str,
+    tmp_dest: Path,
+    file: dict,
+    lock,
+    state: dict,
+    cancel_event: threading.Event,
+    headers: dict[str, str] | None = None,
+) -> None:
+    helper = """import json, os, sys, urllib.error, urllib.request
+c=json.loads(sys.stdin.read()); offset=os.path.getsize(c['part']) if os.path.exists(c['part']) else 0
+headers={'User-Agent':'Mozilla/5.0','Accept-Encoding':'identity'}
+if offset: headers['Range']='bytes=%d-' % offset
+request=urllib.request.Request(c['url'], headers=headers)
+for k, v in (c.get('headers') or {}).items():
+    request.add_unredirected_header(k, v)
+try:
+    with urllib.request.urlopen(request, timeout=30) as response:
+        append=bool(offset and response.status==206)
+        with open(c['part'], 'ab' if append else 'wb') as output:
+            while True:
+                chunk=response.read(1024*1024)
+                if not chunk: break
+                output.write(chunk)
+except urllib.error.HTTPError as error:
+    print('HTTP %d' % error.code, flush=True)
+    if error.code == 416: sys.exit(43)
+    if error.code in (429, 502, 503): sys.exit(44)
+    sys.exit(42 if error.code in (401, 403) else 1)
+except Exception:
+    print('download failed', flush=True); sys.exit(1)
+"""
+    runtime_root = _runtime_root()
+    runtime_root.mkdir(parents=True, exist_ok=True)
+    payload = _ctx.json.dumps({"url": url, "part": str(tmp_dest), "headers": headers or {}}).encode("utf-8")
+
+    for attempt in range(len(_RETRY_BACKOFF_SECONDS) + 1):
+        while True:
+            if cancel_event.is_set():
+                raise _DriveSyncCancelled()
+            if _downloads_busy():
+                if _wait_for_downloads_or_cancel(lock, state, cancel_event):
+                    raise _DriveSyncCancelled()
+            previous_time = time.monotonic()
+            previous_size = tmp_dest.stat().st_size if tmp_dest.exists() else 0
+            yielded = False
+            with (runtime_root / "setup.log").open("ab") as log:
+                process = _ctx.subprocess.Popen(
+                    [_ctx.sys.executable, "-c", helper],
+                    stdin=_ctx.subprocess.PIPE,
+                    stdout=log,
+                    stderr=_ctx.subprocess.STDOUT,
+                    cwd=runtime_root,
+                    start_new_session=True,
+                )
+                process.stdin.write(payload)
+                process.stdin.close()
+                while process.poll() is None:
+                    if cancel_event.is_set():
+                        _stop_drive_subprocess(process)
+                        raise _DriveSyncCancelled()
+                    if _downloads_busy():
+                        _stop_drive_subprocess(process)
+                        yielded = True
+                        break
+                    cancel_event.wait(0.5)
+                    size = tmp_dest.stat().st_size if tmp_dest.exists() else 0
+                    now = time.monotonic()
+                    rate = max(0, size - previous_size) / max(now - previous_time, 0.001) / (1024 * 1024)
+                    with lock:
+                        state["copied"] = size
+                        state["rate_mb_s"] = round(rate, 2)
+                    previous_time, previous_size = now, size
+            if yielded:
+                continue
+            break
+
+        if cancel_event.is_set():
+            raise _DriveSyncCancelled()
+        rc = int(process.returncode or 0)
+        if rc == 44 and attempt < len(_RETRY_BACKOFF_SECONDS):
+            if cancel_event.wait(_RETRY_BACKOFF_SECONDS[attempt]):
+                raise _DriveSyncCancelled()
+            continue
+        if rc == 42:
+            source_type = file.get("source") or "hf"
+            raise RuntimeError(_civitai_rejected_token_message() if source_type == "civitai" else _hf_token_error_message())
+        if rc not in (0, 43):
+            raise RuntimeError(f"Drive indirmesi başarısız oldu (kod {rc}).")
+        return
+
+
+def _download_remote_to_drive(dest: Path, file: dict, lock, state: dict, cancel_event: threading.Event) -> None:
+    url, headers = _remote_source_spec(file)
+    tmp_dest = dest.with_name(dest.name + ".tmp")
+    with lock:
+        state["_tmp_dest"] = str(tmp_dest)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        used_aria2 = _drive_aria2_download(url, tmp_dest, file, lock, state, cancel_event, headers=headers)
+        if not used_aria2:
+            _drive_urllib_download(url, tmp_dest, file, lock, state, cancel_event, headers=headers)
+        if cancel_event.is_set():
+            raise _DriveSyncCancelled()
+        if not _call_valid_model(tmp_dest, file, cancel=cancel_event, group="drive_sync"):
+            raise RuntimeError("Model dosyasının bütünlüğü doğrulanamadı.")
+        os.replace(tmp_dest, dest)
+        _write_verification(dest, file)
+        final_size = dest.stat().st_size if dest.is_file() else int(file.get("size") or 0)
+        with lock:
+            state["copied"] = final_size
+        _log_line(f"[pod-setup] Drive arşivine indirildi: {file['name']}")
+    except Exception:
+        tmp_dest.unlink(missing_ok=True)
+        tmp_dest.with_name(tmp_dest.name + ".aria2").unlink(missing_ok=True)
+        raise
+    finally:
+        with lock:
+            state.pop("_tmp_dest", None)
+
+
+def _drive_sync_worker() -> None:
+    lock, queue, state, cancel_event = _sync_refs()
     while True:
         with lock:
-            if not queue:
-                state["active"] = False
-                state["queued"] = []
-                state["current_name"] = None
-                state["copied"] = 0
-                state["total"] = 0
+            if cancel_event.is_set() or not queue:
+                queue.clear()
+                _reset_sync_state(state, keep_error=not cancel_event.is_set())
+                _clear_sync_thread()
+                return
+            next_name = queue[0]["name"]
+            queued_rest = [item["name"] for item in queue[1:]]
+
+        if _downloads_busy():
+            with lock:
+                state["active"] = True
+                state["waiting_for_downloads"] = True
+                state["current_name"] = next_name
+                state["queued"] = queued_rest
                 state["rate_mb_s"] = None
-                if hasattr(_ctx, "_drive_sync_thread"):
-                    _ctx._drive_sync_thread = None
-                else:
-                    _FALLBACK_SYNC_THREAD = None
+            if _wait_for_downloads_or_cancel(lock, state, cancel_event):
+                with lock:
+                    queue.clear()
+                    _reset_sync_state(state)
+                    _clear_sync_thread()
+                return
+
+        with lock:
+            if cancel_event.is_set() or not queue:
+                queue.clear()
+                _reset_sync_state(state, keep_error=not cancel_event.is_set())
+                _clear_sync_thread()
                 return
             job = queue.pop(0)
-            source = Path(job["source"])
+            mode = job.get("mode") or "copy"
+            source = Path(job["source"]) if job.get("source") else None
             dest = Path(job["dest"])
             file = job["file"]
-            total = source.stat().st_size if source.is_file() else int(file.get("size") or 0)
+            total = (
+                source.stat().st_size
+                if mode == "copy" and source is not None and source.is_file()
+                else int(file.get("size") or 0)
+            )
             state["active"] = True
+            state["waiting_for_downloads"] = False
             state["queued"] = [item["name"] for item in queue]
             state["current_name"] = job["name"]
             state["copied"] = 0
@@ -154,40 +508,45 @@ def _drive_sync_worker() -> None:
             state["rate_mb_s"] = None
             state["error"] = None
 
-        tmp_dest = dest.with_name(dest.name + ".tmp")
         try:
-            if not source.is_file():
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            copied = 0
-            previous_copied = 0
-            last_report = time.monotonic()
-            with source.open("rb") as src_stream, tmp_dest.open("wb") as dst_stream:
-                while True:
-                    chunk = src_stream.read(_VERIFY_CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    dst_stream.write(chunk)
-                    copied += len(chunk)
-                    now = time.monotonic()
-                    if now - last_report >= 0.5:
-                        rate = max(0, copied - previous_copied) / max(now - last_report, 0.001) / (1024 * 1024)
-                        with lock:
-                            state["copied"] = copied
-                            state["rate_mb_s"] = round(rate, 2)
-                        last_report = now
-                        previous_copied = copied
-                dst_stream.flush()
-            os.replace(tmp_dest, dest)
-            _write_verification(dest, file)
+            if mode == "remote":
+                _download_remote_to_drive(dest, file, lock, state, cancel_event)
+            elif source is not None:
+                _copy_to_drive(source, dest, file, lock, state, cancel_event)
+        except _DriveSyncCancelled:
             with lock:
-                state["copied"] = copied
-            _log_line(f"[pod-setup] Drive arşivine yedeklendi: {job['name']}")
+                queue.clear()
+                _reset_sync_state(state)
+                _clear_sync_thread()
+            _log_line(f"[pod-setup] Drive arşivi aktarımı iptal edildi: {job['name']}")
+            return
         except Exception as exc:
-            tmp_dest.unlink(missing_ok=True)
             with lock:
                 state["error"] = f"{job['name']}: {type(exc).__name__}"
             _log_line(f"[pod-setup] UYARI: Drive arşivine yedeklenemedi ({job['name']}: {type(exc).__name__}).")
+
+
+def _enqueue_drive_job(job: dict) -> bool:
+    lock, queue, state, cancel_event = _sync_refs()
+    file = job["file"]
+    job_key = (file["dir"], file["name"])
+    with lock:
+        if state.get("active") and state.get("current_name") == file["name"]:
+            return False
+        if any((item["file"]["dir"], item["file"]["name"]) == job_key for item in queue):
+            return False
+        queue.append(job)
+        state["queued"] = [item["name"] for item in queue]
+        current_thread = getattr(_ctx, "_drive_sync_thread", _FALLBACK_SYNC_THREAD)
+        if current_thread is None or not current_thread.is_alive():
+            cancel_event.clear()
+            worker = threading.Thread(target=_drive_sync_worker, name="colab-drive-sync", daemon=True)
+            if hasattr(_ctx, "_drive_sync_thread"):
+                _ctx._drive_sync_thread = worker
+            else:
+                globals()["_FALLBACK_SYNC_THREAD"] = worker
+            worker.start()
+    return True
 
 
 def _enqueue_drive_sync(source_path: Path, file: dict) -> bool:
@@ -204,30 +563,92 @@ def _enqueue_drive_sync(source_path: Path, file: dict) -> bool:
         return False
     if dest.is_file() and _size_matches(dest, file) and _model_verified(dest, file):
         return False
+    return _enqueue_drive_job({
+        "mode": "copy",
+        "source": str(source_path),
+        "dest": str(dest),
+        "file": dict(file),
+        "name": file["name"],
+    })
 
-    lock, queue, state = _sync_refs()
-    job_key = (file["dir"], file["name"])
+
+def _auto_enqueue_drive_sync(source_path: Path, file: dict) -> bool:
+    """Enqueue background Drive sync after SSD download only when explicitly enabled."""
+    if _ctx.os.environ.get("COLAB_AUTO_SYNC_MODELS_TO_DRIVE", "0") != "1":
+        return False
+    return _enqueue_drive_sync(source_path, file)
+
+
+def cancel_drive_sync() -> dict:
+    """Cancel any active or queued Drive sync/download and clean up temporary files."""
+    lock, queue, state, cancel_event = _sync_refs()
+    cancel_event.set()
     with lock:
-        if state.get("active") and state.get("current_name") == file["name"]:
-            return False
-        if any((item["file"]["dir"], item["file"]["name"]) == job_key for item in queue):
-            return False
-        queue.append({
-            "source": str(source_path),
-            "dest": str(dest),
-            "file": dict(file),
-            "name": file["name"],
-        })
-        state["queued"] = [item["name"] for item in queue]
-        current_thread = getattr(_ctx, "_drive_sync_thread", _FALLBACK_SYNC_THREAD)
-        if current_thread is None or not current_thread.is_alive():
-            worker = threading.Thread(target=_drive_sync_worker, name="colab-drive-sync", daemon=True)
-            if hasattr(_ctx, "_drive_sync_thread"):
-                _ctx._drive_sync_thread = worker
-            else:
-                globals()["_FALLBACK_SYNC_THREAD"] = worker
-            worker.start()
-    return True
+        queue.clear()
+        state["queued"] = []
+        state["waiting_for_downloads"] = False
+        tmp_path = state.get("_tmp_dest")
+        worker = getattr(_ctx, "_drive_sync_thread", _FALLBACK_SYNC_THREAD)
+    if worker is not None and worker.is_alive() and threading.current_thread() is not worker:
+        worker.join(timeout=2.0)
+    if tmp_path:
+        Path(tmp_path).unlink(missing_ok=True)
+        Path(str(tmp_path) + ".aria2").unlink(missing_ok=True)
+    with lock:
+        _reset_sync_state(state)
+    return drive_sync_status()
+
+
+def save_group_to_drive(group_id: str) -> dict:
+    """Archive a model group to Google Drive (from local SSD or directly from remote)."""
+    catalog = getattr(_ctx, "CATALOG", None) or {}
+    if not group_id or group_id not in catalog:
+        raise ValueError(f"Bilinmeyen model grubu: {group_id}")
+    if not is_colab_mode():
+        raise RuntimeError("Drive arşivi yalnızca Colab ortamında kullanılabilir.")
+    drive_dir = _drive_models_dir()
+    if drive_dir is None:
+        raise RuntimeError("COLAB_DRIVE_MODELS_DIR tanımlı değil.")
+    try:
+        drive_dir.mkdir(parents=True, exist_ok=True)
+        if not os.access(drive_dir, os.W_OK):
+            raise RuntimeError("Google Drive model dizini yazılabilir değil.")
+    except OSError as exc:
+        raise RuntimeError(f"Google Drive model dizini hazırlanamadı: {exc}") from exc
+
+    group = catalog[group_id]
+    models_root = Path(getattr(_ctx, "MODELS", _runtime_root() / "ComfyUI" / "models"))
+    queued: list[str] = []
+    skipped: list[str] = []
+    for file in group.get("files") or []:
+        dest = drive_dir / file["dir"] / file["name"]
+        if dest.is_file() and _size_matches(dest, file) and _model_verified(dest, file):
+            skipped.append(file["name"])
+            continue
+        local_source = models_root / file["dir"] / file["name"]
+        if (
+            _resolve_path_safe(dest) != _resolve_path_safe(local_source)
+            and local_source.is_file()
+            and _size_matches(local_source, file)
+            and _model_verified(local_source, file)
+        ):
+            _enqueue_drive_job({
+                "mode": "copy",
+                "source": str(local_source),
+                "dest": str(dest),
+                "file": dict(file),
+                "name": file["name"],
+            })
+        else:
+            _enqueue_drive_job({
+                "mode": "remote",
+                "source": None,
+                "dest": str(dest),
+                "file": dict(file),
+                "name": file["name"],
+            })
+        queued.append(file["name"])
+    return {"group": group_id, "queued": queued, "skipped": skipped}
 
 
 def _stage_from_drive(drive_source: Path, target: Path, file: dict, cancel, group: str) -> bool:
@@ -660,11 +1081,11 @@ def _model(file, cancel, group):
     source_type = file.get("source") or "hf"
     if source_type == "civitai":
         _ctx._civitai_model(target, file, cancel, group)
-        _enqueue_drive_sync(target, file)
+        _auto_enqueue_drive_sync(target, file)
         return
     if source_type == "url":
         _ctx._url_model(target, file, cancel, group)
-        _enqueue_drive_sync(target, file)
+        _auto_enqueue_drive_sync(target, file)
         return
 
     use_stage, staged_part = _staging_plan(target, file)
@@ -754,7 +1175,7 @@ except HfHubHTTPError as e:
                         if _promote_to_target(
                             aria2_part, target, file, cancel, group, use_stage=True, verify_sha256=True
                         ):
-                            _enqueue_drive_sync(target, file)
+                            _auto_enqueue_drive_sync(target, file)
                             return
                     else:
                         _ctx._progress(
@@ -766,7 +1187,7 @@ except HfHubHTTPError as e:
                         )
                         if _call_valid_model(aria2_part, file, cancel=cancel, group=group):
                             if _promote_to_target(aria2_part, target, file, cancel, group, use_stage=use_stage):
-                                _enqueue_drive_sync(target, file)
+                                _auto_enqueue_drive_sync(target, file)
                                 return
                     aria2_part.unlink(missing_ok=True)
                 continue
@@ -902,13 +1323,13 @@ except HfHubHTTPError as e:
                     )
                     if hf_verified:
                         if _promote_to_target(source, target, file, cancel, group, use_stage=use_stage):
-                            _enqueue_drive_sync(target, file)
+                            _auto_enqueue_drive_sync(target, file)
                             return
                     elif use_stage and getattr(_ctx, "_valid_model", _valid_model) is _valid_model:
                         if _promote_to_target(
                             source, target, file, cancel, group, use_stage=True, verify_sha256=True
                         ):
-                            _enqueue_drive_sync(target, file)
+                            _auto_enqueue_drive_sync(target, file)
                             return
                     else:
                         _ctx._progress(
@@ -920,7 +1341,7 @@ except HfHubHTTPError as e:
                         )
                         if _call_valid_model(source, file, cancel=cancel, group=group):
                             if _promote_to_target(source, target, file, cancel, group, use_stage=use_stage):
-                                _enqueue_drive_sync(target, file)
+                                _auto_enqueue_drive_sync(target, file)
                                 return
                     source.unlink(missing_ok=True)
                 break
