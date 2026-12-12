@@ -101,7 +101,21 @@ def _inject_webui_port_meta(html_bytes, port):
 def _allowed_tunnel_origins():
     """Return configured HTTPS tunnel hostnames or dot-prefixed domain suffixes."""
     raw = os.environ.get("WEBUI_ALLOWED_ORIGINS", "")
-    return [item.strip().lower() for item in raw.split(",") if item.strip() and item.strip() != "."]
+    origins = []
+    for item in raw.split(","):
+        entry = item.strip().lower()
+        if not entry or entry == ".":
+            continue
+        if "://" in entry:
+            parsed = urllib.parse.urlparse(entry)
+            if parsed.scheme != "https" or not parsed.hostname:
+                continue
+            entry = parsed.hostname.lower()
+        else:
+            entry = entry.rstrip("/")
+        if entry and entry != "." and entry not in origins:
+            origins.append(entry)
+    return origins
 
 
 def _is_allowed_tunnel_origin(parca, allowed_origins):
@@ -1993,6 +2007,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         proxy_port = getattr(self.server, "server_port", 8189)
         proxy_host = f"{pod_id.lower()}-{proxy_port}.proxy.runpod.net" if pod_id else None
         allowed_origins = _allowed_tunnel_origins()
+        forwarded_proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
         for baslik in ("Origin", "Referer"):
             deger = self.headers.get(baslik)
             if not deger:
@@ -2000,6 +2015,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 parca = urllib.parse.urlparse(deger)
                 origin_host = (parca.hostname or "").lower()
+                if forwarded_proto == "https" and parca.scheme != "https":
+                    self._send(403, '{"hata":"origin hatasi"}')
+                    return False
                 pod_proxy = (origin_host == proxy_host and parca.scheme == "https"
                              and parca.port in (None, 443))
                 tunnel_ok = _is_allowed_tunnel_origin(parca, allowed_origins)
@@ -2017,15 +2035,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _setup_post(self, parsed):
         return _handle_setup_post(self, parsed, sys.modules[__name__])
 
-    @staticmethod
-    def _oturum_cerezi(token):
-        return [("Set-Cookie", "%s=%s; HttpOnly; Path=/; SameSite=Lax; Max-Age=%d"
-                % (auth.COKIE_ADI, token, auth.OTURUM_SURE_SN))]
+    def _istek_https_mi(self):
+        headers = getattr(self, "headers", None) or {}
+        proto = (headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        if proto == "https":
+            return True
+        for baslik in ("Origin", "Referer"):
+            deger = headers.get(baslik)
+            if deger:
+                try:
+                    if urllib.parse.urlparse(deger).scheme.lower() == "https":
+                        return True
+                except Exception:
+                    pass
+        return False
 
-    @staticmethod
-    def _cerez_sil():
-        return [("Set-Cookie", "%s=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0"
-                % auth.COKIE_ADI)]
+    def _oturum_cerezi(self, token):
+        secure = "; Secure" if self._istek_https_mi() else ""
+        return [("Set-Cookie", "%s=%s; HttpOnly; Path=/; SameSite=Lax; Max-Age=%d%s"
+                % (auth.COKIE_ADI, token, auth.OTURUM_SURE_SN, secure))]
+
+    def _cerez_sil(self):
+        secure = "; Secure" if self._istek_https_mi() else ""
+        return [("Set-Cookie", "%s=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0%s"
+                % (auth.COKIE_ADI, secure))]
 
     def parse_request(self):
         ok = super().parse_request()

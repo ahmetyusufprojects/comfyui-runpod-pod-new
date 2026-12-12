@@ -17,7 +17,9 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable, Iterable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEBUI_DIR = REPO_ROOT / "webui_flux2"
@@ -41,6 +43,17 @@ PINNED_VENV_PACKAGES = (
 )
 
 TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+LOCALHOSTRUN_URL_RE = re.compile(
+    r"https://([a-z0-9-]+)\.(lhr\.life|lhrtunnel\.link|localhost\.run)\b",
+    re.IGNORECASE,
+)
+LOCALHOSTRUN_IGNORED_SUBDOMAINS = frozenset(("www", "admin", "docs", "app", "status", "blog"))
+CLOUDFLARED_RATE_LIMIT_RE = re.compile(
+    r"(?:status\s*429|429\s+too\s+many\s+requests|tunnelstore\s+request\s+failed|rate.?limit)",
+    re.IGNORECASE,
+)
+VALID_TUNNEL_MODES = frozenset(("auto", "colab", "cloudflared", "localhostrun"))
 NODE_MIN_VERSION = (20, 19, 0)
 FRONTEND_HASH_IGNORE = frozenset(("node_modules", "dist", ".vite", ".vitest-cache"))
 CLOUDFLARED_URL = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
@@ -491,6 +504,42 @@ def resolve_secrets(environ: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+class CloudflaredRateLimitError(RuntimeError):
+    """Raised when Cloudflare quick tunnel provisioning fails with HTTP 429."""
+
+
+@dataclass
+class ExposedEndpoints:
+    """Resolved primary/secondary URLs and any background tunnel processes."""
+
+    webui_url: str
+    setup_url: str
+    colab_webui_url: str | None = None
+    colab_setup_url: str | None = None
+    public_webui_url: str | None = None
+    public_setup_url: str | None = None
+    tunnels: list[tuple[int, str, subprocess.Popen[str]]] = field(default_factory=list)
+
+    @property
+    def all_urls(self) -> list[str]:
+        urls: list[str] = []
+        for url in (
+            self.colab_webui_url,
+            self.colab_setup_url,
+            self.public_webui_url,
+            self.public_setup_url,
+            self.webui_url,
+            self.setup_url,
+        ):
+            if url and url not in urls:
+                urls.append(url)
+        return urls
+
+    @property
+    def allowed_origins(self) -> str:
+        return collect_allowed_origins(self.all_urls)
+
+
 def ensure_cloudflared(binary_path: Path = CLOUDFLARED_BIN) -> Path:
     """Download cloudflared-linux-amd64 if missing."""
     if binary_path.is_file() and os.access(binary_path, os.X_OK):
@@ -510,9 +559,120 @@ def extract_trycloudflare_url(line: str) -> str | None:
     return match.group(0).lower() if match else None
 
 
-def _start_tunnel(cloudflared_bin: Path, local_port: int, timeout_sec: int = 60) -> tuple[subprocess.Popen[str], str]:
+def extract_localhostrun_url(line: str) -> str | None:
+    """Extract the assigned public HTTPS tunnel URL from localhost.run SSH output."""
+    cleaned = ANSI_ESCAPE_RE.sub("", line or "")
+    for match in LOCALHOSTRUN_URL_RE.finditer(cleaned):
+        subdomain = match.group(1).lower()
+        domain = match.group(2).lower()
+        if subdomain in LOCALHOSTRUN_IGNORED_SUBDOMAINS:
+            continue
+        return f"https://{subdomain}.{domain}"
+    return None
+
+
+def is_cloudflared_rate_limited(output: str) -> bool:
+    """Return True when cloudflared output indicates Cloudflare 429 rate limiting."""
+    return bool(CLOUDFLARED_RATE_LIMIT_RE.search(output or ""))
+
+
+def extract_origin_host(url: str) -> str | None:
+    """Return normalized lowercase hostname for an HTTP(S) URL, or None."""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return None
+    return parsed.hostname.lower()
+
+
+def collect_allowed_origins(urls: Iterable[str]) -> str:
+    """Collect a deduplicated comma-separated list of origin hostnames."""
+    hosts: list[str] = []
+    for url in urls:
+        host = extract_origin_host(url)
+        if host and host not in hosts:
+            hosts.append(host)
+    return ",".join(hosts)
+
+
+def _is_truthy(value: str | None) -> bool:
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def get_tunnel_mode(environ: dict[str, str] | None = None) -> str:
+    """Validate and return COLAB_TUNNEL_MODE ('auto', 'colab', 'cloudflared', 'localhostrun')."""
+    env = environ if environ is not None else os.environ
+    raw = (env.get("COLAB_TUNNEL_MODE") or "auto").strip().lower()
+    if raw not in VALID_TUNNEL_MODES:
+        raise ValueError(
+            f"Geçersiz COLAB_TUNNEL_MODE değeri: {raw!r}. "
+            f"Beklenenler: {', '.join(sorted(VALID_TUNNEL_MODES))}"
+        )
+    return raw
+
+
+def discover_colab_proxy_url(port: int) -> str | None:
+    """Resolve Google Colab's built-in authenticated HTTPS proxy URL for a local port."""
+    try:
+        from google.colab import output as colab_output  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+
+    eval_js = getattr(colab_output, "eval_js", None)
+    if not callable(eval_js):
+        return None
+
+    expressions = (
+        f"google.colab.kernel.proxyPort({int(port)}, {{'cache': False}})",
+        f"google.colab.kernel.proxyPort({int(port)})",
+    )
+    for expr in expressions:
+        try:
+            raw = eval_js(expr)
+        except Exception:
+            continue
+        if not isinstance(raw, str):
+            continue
+        candidate = raw.strip().rstrip("/")
+        parsed = urllib.parse.urlparse(candidate)
+        if parsed.scheme.lower() in ("http", "https") and parsed.hostname:
+            return candidate
+    return None
+
+
+def ensure_ssh_client() -> str:
+    """Locate the ssh binary, installing openssh-client via apt-get if unavailable."""
+    ssh_bin = shutil.which("ssh")
+    if ssh_bin:
+        return ssh_bin
+    if shutil.which("apt-get") is not None:
+        print("[colab] ssh istemcisi (openssh-client) kuruluyor...", flush=True)
+        env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+        _run_checked(["apt-get", "update", "-qq"], label="apt-get update", env=env)
+        _run_checked(
+            ["apt-get", "install", "-y", "-qq", "--no-install-recommends", "openssh-client"],
+            label="openssh-client kurulumu",
+            env=env,
+        )
+        ssh_bin = shutil.which("ssh")
+        if ssh_bin:
+            return ssh_bin
+    raise RuntimeError("ssh komutu bulunamadı; localhost.run tüneli başlatılamıyor.")
+
+
+def _start_url_process(
+    cmd: list[str],
+    *,
+    label: str,
+    local_port: int,
+    extractor: Callable[[str], str | None],
+    timeout_sec: int = 60,
+) -> tuple[subprocess.Popen[str], str]:
     proc = subprocess.Popen(
-        [str(cloudflared_bin), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{local_port}"],
+        cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -529,26 +689,241 @@ def _start_tunnel(cloudflared_bin: Path, local_port: int, timeout_sec: int = 60)
             if len(recent_lines) > 30:
                 recent_lines.pop(0)
             if not found_url:
-                url = extract_trycloudflare_url(line)
+                url = extractor(line)
                 if url:
                     found_url.append(url)
                     ready_event.set()
 
-    thread = threading.Thread(target=reader, daemon=True, name=f"cloudflared-{local_port}")
+    thread = threading.Thread(target=reader, daemon=True, name=f"{label}-{local_port}")
     thread.start()
 
     deadline = time.monotonic() + timeout_sec
     while not ready_event.wait(timeout=0.25):
         if proc.poll() is not None:
+            thread.join(timeout=0.5)
             _stop_process(proc)
             tail = "\n".join(recent_lines[-10:])
-            raise RuntimeError(f"cloudflared ({local_port}) erken kapandı:\n{tail}")
+            if label == "cloudflared" and is_cloudflared_rate_limited(tail):
+                raise CloudflaredRateLimitError(f"{label} ({local_port}) erken kapandı:\n{tail}")
+            raise RuntimeError(f"{label} ({local_port}) erken kapandı:\n{tail}")
         if time.monotonic() >= deadline:
             _stop_process(proc)
+            thread.join(timeout=0.5)
             tail = "\n".join(recent_lines[-10:])
-            raise TimeoutError(f"cloudflared ({local_port}) {timeout_sec}s içinde URL vermedi:\n{tail}")
+            raise TimeoutError(f"{label} ({local_port}) {timeout_sec}s içinde URL vermedi:\n{tail}")
 
     return proc, found_url[0]
+
+
+def _start_tunnel(
+    cloudflared_bin: Path,
+    local_port: int,
+    timeout_sec: int = 60,
+    *,
+    max_attempts: int = 2,
+    retry_delay: float = 2.0,
+) -> tuple[subprocess.Popen[str], str]:
+    cmd = [
+        str(cloudflared_bin),
+        "tunnel",
+        "--no-autoupdate",
+        "--url",
+        f"http://127.0.0.1:{int(local_port)}",
+    ]
+    attempts = max(1, int(max_attempts))
+    last_exc: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return _start_url_process(
+                cmd,
+                label="cloudflared",
+                local_port=local_port,
+                extractor=extract_trycloudflare_url,
+                timeout_sec=timeout_sec,
+            )
+        except CloudflaredRateLimitError as exc:
+            last_exc = exc
+            if attempt < attempts:
+                print(
+                    f"[colab] cloudflared ({local_port}) 429 hız sınırına takıldı; "
+                    f"{retry_delay:.0f}s sonra tekrar deneniyor ({attempt}/{attempts})...",
+                    flush=True,
+                )
+                if retry_delay > 0:
+                    time.sleep(retry_delay)
+            else:
+                raise
+        except (RuntimeError, TimeoutError) as exc:
+            last_exc = exc
+            if attempt < attempts:
+                print(
+                    f"[colab] cloudflared ({local_port}) başlatılamadı; tekrar deneniyor ({attempt}/{attempts})...",
+                    flush=True,
+                )
+                if retry_delay > 0:
+                    time.sleep(retry_delay)
+            else:
+                raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _start_localhostrun_tunnel(
+    local_port: int,
+    timeout_sec: int = 60,
+    ssh_bin: str | None = None,
+) -> tuple[subprocess.Popen[str], str]:
+    resolved_ssh = ssh_bin or ensure_ssh_client()
+    cmd = [
+        resolved_ssh,
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ConnectTimeout=20",
+        "-R",
+        f"80:127.0.0.1:{int(local_port)}",
+        "nokey@localhost.run",
+    ]
+    return _start_url_process(
+        cmd,
+        label="localhost.run",
+        local_port=local_port,
+        extractor=extract_localhostrun_url,
+        timeout_sec=timeout_sec,
+    )
+
+
+def expose_webui_endpoints(
+    environ: dict[str, str] | None = None,
+    *,
+    ports: tuple[int, int] = (8189, 8192),
+) -> ExposedEndpoints:
+    """Resolve Colab proxy URLs and/or public fallback tunnels without crashing on 429."""
+    env = environ if environ is not None else os.environ
+    mode = get_tunnel_mode(env)
+    want_public_in_auto = _is_truthy(env.get("COLAB_PUBLIC_TUNNEL"))
+
+    colab_urls: dict[int, str | None] = {
+        port: discover_colab_proxy_url(port) for port in ports
+    }
+    colab_8189 = colab_urls.get(8189)
+    colab_8192 = colab_urls.get(8192)
+    has_all_colab = all(colab_urls.get(port) for port in ports)
+
+    if mode == "colab":
+        if not has_all_colab:
+            raise RuntimeError(
+                "Colab dahili proxy URL'leri alınamadı; "
+                "COLAB_TUNNEL_MODE=auto veya localhostrun kullanın."
+            )
+        print("[colab] Colab dahili HTTPS proxy bağlantıları hazır (harici tünel kapalı).", flush=True)
+        return ExposedEndpoints(
+            webui_url=colab_8189 or "",
+            setup_url=colab_8192 or "",
+            colab_webui_url=colab_8189,
+            colab_setup_url=colab_8192,
+        )
+
+    if mode == "auto" and has_all_colab and not want_public_in_auto:
+        print("[colab] Colab dahili HTTPS proxy bağlantıları hazır (harici tünel gerekmiyor).", flush=True)
+        return ExposedEndpoints(
+            webui_url=colab_8189 or "",
+            setup_url=colab_8192 or "",
+            colab_webui_url=colab_8189,
+            colab_setup_url=colab_8192,
+        )
+
+    needed_public_ports = (
+        ports
+        if mode in ("cloudflared", "localhostrun") or want_public_in_auto
+        else tuple(port for port in ports if not colab_urls.get(port))
+    )
+
+    public_urls: dict[int, str | None] = {}
+    tunnels: list[tuple[int, str, subprocess.Popen[str]]] = []
+    cloudflared_bin: Path | None = None
+    cloudflared_blocked = mode == "localhostrun"
+
+    try:
+        for port in needed_public_ports:
+            proc: subprocess.Popen[str] | None = None
+            provider = ""
+            url: str | None = None
+            last_error: Exception | None = None
+
+            if not cloudflared_blocked:
+                try:
+                    if cloudflared_bin is None:
+                        cloudflared_bin = ensure_cloudflared()
+                    print(f"[colab] Cloudflare tüneli başlatılıyor ({port})...", flush=True)
+                    proc, url = _start_tunnel(cloudflared_bin, port)
+                    provider = "cloudflared"
+                except CloudflaredRateLimitError as exc:
+                    cloudflared_blocked = True
+                    last_error = exc
+                    print(
+                        f"[colab] cloudflared ({port}) 429 hız sınırına takıldı; "
+                        "localhost.run yedek tüneline geçiliyor...",
+                        flush=True,
+                    )
+                except (RuntimeError, TimeoutError, OSError) as exc:
+                    last_error = exc
+                    print(
+                        f"[colab] cloudflared ({port}) başlatılamadı ({exc}); "
+                        "localhost.run yedek tüneline geçiliyor...",
+                        flush=True,
+                    )
+
+            if url is None:
+                try:
+                    print(f"[colab] localhost.run SSH tüneli başlatılıyor ({port})...", flush=True)
+                    proc, url = _start_localhostrun_tunnel(port)
+                    provider = "localhost.run"
+                except (RuntimeError, TimeoutError, OSError) as exc:
+                    last_error = exc
+
+            if url is not None and proc is not None:
+                public_urls[port] = url
+                tunnels.append((port, provider, proc))
+            elif colab_urls.get(port):
+                print(
+                    f"[colab] UYARI: Genel tünel ({port}) açılamadı ({last_error}); "
+                    "Colab dahili proxy bağlantısı ile devam ediliyor.",
+                    flush=True,
+                )
+            else:
+                raise RuntimeError(
+                    f"Port {port} için erişim tüneli açılamadı: {last_error}"
+                ) from last_error
+    except Exception:
+        for _, _, proc in tunnels:
+            _stop_process(proc, timeout=5)
+        raise
+
+    public_8189 = public_urls.get(8189)
+    public_8192 = public_urls.get(8192)
+    if mode in ("cloudflared", "localhostrun"):
+        primary_8189 = public_8189 or colab_8189 or ""
+        primary_8192 = public_8192 or colab_8192 or ""
+    else:
+        primary_8189 = colab_8189 or public_8189 or ""
+        primary_8192 = colab_8192 or public_8192 or ""
+
+    return ExposedEndpoints(
+        webui_url=primary_8189,
+        setup_url=primary_8192,
+        colab_webui_url=colab_8189,
+        colab_setup_url=colab_8192,
+        public_webui_url=public_8189,
+        public_setup_url=public_8192,
+        tunnels=tunnels,
+    )
 
 
 def _stop_process(proc: subprocess.Popen | None, timeout: int = 10) -> None:
@@ -584,11 +959,46 @@ def _wait_for_health(server_proc: subprocess.Popen, urls: tuple[str, ...], timeo
         time.sleep(0.5)
 
 
-def _display_links(webui_url: str, setup_url: str) -> None:
-    setup_surface_url = f"{setup_url}/?surface=setup"
+def _build_setup_surface_url(setup_url: str) -> str:
+    parsed = urllib.parse.urlsplit(setup_url.strip())
+    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    query["surface"] = ["setup"]
+    path = parsed.path if parsed.path else "/"
+    if not path.startswith("/"):
+        path = "/" + path
+    return urllib.parse.urlunsplit(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            path,
+            urllib.parse.urlencode(query, doseq=True),
+            parsed.fragment,
+        )
+    )
+
+
+def _display_links(
+    webui_url: str,
+    setup_url: str,
+    *,
+    secondary_webui_url: str | None = None,
+    secondary_setup_url: str | None = None,
+) -> None:
+    setup_surface_url = _build_setup_surface_url(setup_url)
     print("\n" + "=" * 64, flush=True)
     print(f"WebUI (8189):            {webui_url}", flush=True)
     print(f"Model Yöneticisi (8192): {setup_surface_url}", flush=True)
+    has_secondary = (
+        (secondary_webui_url and secondary_webui_url != webui_url)
+        or (secondary_setup_url and secondary_setup_url != setup_url)
+    )
+    if has_secondary:
+        print("-" * 64, flush=True)
+        if secondary_webui_url and secondary_webui_url != webui_url:
+            print(f"Genel Tünel WebUI (8189):            {secondary_webui_url}", flush=True)
+        if secondary_setup_url and secondary_setup_url != setup_url:
+            sec_setup_surface = _build_setup_surface_url(secondary_setup_url)
+            print(f"Genel Tünel Model Yöneticisi (8192): {sec_setup_surface}", flush=True)
     print("=" * 64 + "\n", flush=True)
 
     try:
@@ -598,15 +1008,32 @@ def _display_links(webui_url: str, setup_url: str) -> None:
 
     safe_webui = html.escape(webui_url, quote=True)
     safe_setup = html.escape(setup_surface_url, quote=True)
-    markup = (
-        '<div style="display:flex;gap:12px;flex-wrap:wrap;margin:12px 0;font-family:sans-serif;">'
+    buttons = [
         f'<a href="{safe_webui}" target="_blank" rel="noopener" '
         'style="padding:10px 18px;background:#2563eb;color:#fff;text-decoration:none;'
-        'border-radius:8px;font-weight:600;">WebUI Aç (8189)</a>'
+        'border-radius:8px;font-weight:600;">WebUI Aç (8189)</a>',
         f'<a href="{safe_setup}" target="_blank" rel="noopener" '
         'style="padding:10px 18px;background:#0f766e;color:#fff;text-decoration:none;'
-        'border-radius:8px;font-weight:600;">Model Yöneticisi Aç (8192)</a>'
-        "</div>"
+        'border-radius:8px;font-weight:600;">Model Yöneticisi Aç (8192)</a>',
+    ]
+    if secondary_webui_url and secondary_webui_url != webui_url:
+        safe_sec_web = html.escape(secondary_webui_url, quote=True)
+        buttons.append(
+            f'<a href="{safe_sec_web}" target="_blank" rel="noopener" '
+            'style="padding:10px 18px;background:#475569;color:#fff;text-decoration:none;'
+            'border-radius:8px;font-weight:600;">Genel Tünel WebUI (8189)</a>'
+        )
+    if secondary_setup_url and secondary_setup_url != setup_url:
+        safe_sec_setup = html.escape(_build_setup_surface_url(secondary_setup_url), quote=True)
+        buttons.append(
+            f'<a href="{safe_sec_setup}" target="_blank" rel="noopener" '
+            'style="padding:10px 18px;background:#334155;color:#fff;text-decoration:none;'
+            'border-radius:8px;font-weight:600;">Genel Tünel Model Yöneticisi (8192)</a>'
+        )
+    markup = (
+        '<div style="display:flex;gap:12px;flex-wrap:wrap;margin:12px 0;font-family:sans-serif;">'
+        + "".join(buttons)
+        + "</div>"
     )
     display(HTML(markup))
 
@@ -629,17 +1056,13 @@ def build_server_env(
     for key, value in defaults.items():
         env.setdefault(key, value)
 
-    existing_origins = [
-        item.strip().lower()
-        for item in env.get("WEBUI_ALLOWED_ORIGINS", "").split(",")
-        if item.strip()
-    ]
-    new_origins = [
-        item.strip().lower()
-        for item in allowed_origins.split(",")
-        if item.strip() and item.strip().lower() not in existing_origins
-    ]
-    combined_origins = ",".join([*existing_origins, *new_origins])
+    combined_list: list[str] = []
+    for raw_list in (env.get("WEBUI_ALLOWED_ORIGINS", ""), allowed_origins):
+        for item in raw_list.split(","):
+            normalized = item.strip().lower()
+            if normalized and normalized not in combined_list:
+                combined_list.append(normalized)
+    combined_origins = ",".join(combined_list)
 
     env.update(
         {
@@ -712,7 +1135,6 @@ def main() -> int:
     setup_models_symlink(runtime_root / "ComfyUI", volume_mount)
     resolve_secrets()
 
-    cloudflared_bin = ensure_cloudflared()
     tunnels: list[subprocess.Popen] = []
     server_proc: subprocess.Popen | None = None
     stop_requested = threading.Event()
@@ -724,17 +1146,12 @@ def main() -> int:
     signal.signal(signal.SIGTERM, on_sigterm)
 
     try:
-        print("[colab] Cloudflare tünelleri başlatılıyor...", flush=True)
-        tunnel_8189, url_8189 = _start_tunnel(cloudflared_bin, 8189)
-        tunnels.append(tunnel_8189)
-        tunnel_8192, url_8192 = _start_tunnel(cloudflared_bin, 8192)
-        tunnels.append(tunnel_8192)
+        endpoints = expose_webui_endpoints()
+        tunnels.extend(proc for _, _, proc in endpoints.tunnels)
 
-        host_8189 = (urllib.parse.urlparse(url_8189).hostname or "").lower()
-        host_8192 = (urllib.parse.urlparse(url_8192).hostname or "").lower()
         server_env = build_server_env(
             uv_bin=venv_uv,
-            allowed_origins=f"{host_8189},{host_8192}",
+            allowed_origins=endpoints.allowed_origins,
         )
 
         print("[colab] WebUI sunucusu başlatılıyor...", flush=True)
@@ -749,17 +1166,47 @@ def main() -> int:
             ("http://127.0.0.1:8192/api/setup-state", "http://127.0.0.1:8189/api/sunucu-hazir"),
             timeout_sec=120,
         )
-        _display_links(url_8189, url_8192)
+        secondary_webui = (
+            endpoints.public_webui_url
+            if endpoints.webui_url != endpoints.public_webui_url
+            else endpoints.colab_webui_url
+        )
+        secondary_setup = (
+            endpoints.public_setup_url
+            if endpoints.setup_url != endpoints.public_setup_url
+            else endpoints.colab_setup_url
+        )
+        _display_links(
+            endpoints.webui_url,
+            endpoints.setup_url,
+            secondary_webui_url=secondary_webui,
+            secondary_setup_url=secondary_setup,
+        )
 
+        active_tunnels = list(endpoints.tunnels)
         while not stop_requested.is_set():
             if server_proc.poll() is not None:
                 print(f"[colab] WebUI sunucusu kapandı (kod: {server_proc.returncode}).", flush=True)
                 return int(server_proc.returncode or 0)
-            for idx, tunnel in enumerate(tunnels):
+            for item in list(active_tunnels):
+                port, provider, tunnel = item
                 if tunnel.poll() is not None:
-                    port = 8189 if idx == 0 else 8192
-                    print(f"[colab] Cloudflare tüneli ({port}) kapandı (kod: {tunnel.returncode}).", flush=True)
-                    return 1
+                    has_fallback = bool(
+                        endpoints.colab_webui_url if port == 8189 else endpoints.colab_setup_url
+                    )
+                    if has_fallback:
+                        print(
+                            f"[colab] {provider} tüneli ({port}) kapandı (kod: {tunnel.returncode}); "
+                            "Colab dahili proxy bağlantısı açık kalıyor.",
+                            flush=True,
+                        )
+                        active_tunnels.remove(item)
+                    else:
+                        print(
+                            f"[colab] {provider} tüneli ({port}) kapandı (kod: {tunnel.returncode}).",
+                            flush=True,
+                        )
+                        return 1
             time.sleep(1)
         return 0
     except KeyboardInterrupt:

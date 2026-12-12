@@ -459,3 +459,214 @@ def test_ensure_venv_fallback_without_uv_and_error_reporting(monkeypatch, tmp_pa
         raise AssertionError("Expected CalledProcessError")
     captured = capsys.readouterr()
     assert "ensurepip missing" in captured.err
+
+
+def test_discover_colab_proxy_url_and_allowed_origins(monkeypatch, tmp_path):
+    from colab import launch
+
+    calls: list[str] = []
+
+    def fake_eval_js(expr: str):
+        calls.append(expr)
+        if "8189" in expr:
+            return "https://abc-8189.colab.googleusercontent.com/"
+        if "{'cache': False}" in expr:
+            raise RuntimeError("cache option unsupported")
+        return "https://xyz-8192.colab.googleusercontent.com"
+
+    fake_colab = SimpleNamespace(output=SimpleNamespace(eval_js=fake_eval_js))
+    monkeypatch.setitem(sys.modules, "google", SimpleNamespace(colab=fake_colab))
+    monkeypatch.setitem(sys.modules, "google.colab", fake_colab)
+    monkeypatch.setattr(launch, "ensure_cloudflared", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not download cloudflared")))
+
+    endpoints = launch.expose_webui_endpoints({})
+
+    assert endpoints.webui_url == "https://abc-8189.colab.googleusercontent.com"
+    assert endpoints.setup_url == "https://xyz-8192.colab.googleusercontent.com"
+    assert endpoints.tunnels == []
+    assert calls == [
+        "google.colab.kernel.proxyPort(8189, {'cache': False})",
+        "google.colab.kernel.proxyPort(8192, {'cache': False})",
+        "google.colab.kernel.proxyPort(8192)",
+    ]
+
+    env = launch.build_server_env(
+        uv_bin=tmp_path / "uv",
+        allowed_origins=endpoints.allowed_origins,
+        base_env={"WEBUI_ALLOWED_ORIGINS": "existing.trycloudflare.com"},
+    )
+    assert env["WEBUI_ALLOWED_ORIGINS"] == (
+        "existing.trycloudflare.com,"
+        "abc-8189.colab.googleusercontent.com,"
+        "xyz-8192.colab.googleusercontent.com"
+    )
+    assert launch._build_setup_surface_url("https://xyz-8192.colab.googleusercontent.com/") == (
+        "https://xyz-8192.colab.googleusercontent.com/?surface=setup"
+    )
+
+
+def test_cloudflared_429_falls_back_to_localhostrun_without_crashing(monkeypatch):
+    from colab import launch
+
+    monkeypatch.setattr(launch, "discover_colab_proxy_url", lambda _port: None)
+    monkeypatch.setattr(launch, "ensure_cloudflared", lambda: Path("/opt/bin/cloudflared"))
+    monkeypatch.setattr(launch, "ensure_ssh_client", lambda: "/usr/bin/ssh")
+    monkeypatch.setattr(launch.time, "sleep", lambda _s: None)
+
+    started_cmds: list[list[str]] = []
+
+    class FakeProc:
+        def __init__(self, lines: list[str], returncode: int | None):
+            self.stdout = iter(lines)
+            self._returncode = returncode
+
+        def poll(self):
+            return self._returncode
+
+        def terminate(self):
+            self._returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self._returncode = -9
+
+    def fake_popen(cmd, **_kwargs):
+        started_cmds.append(list(cmd))
+        if cmd[0] == "/opt/bin/cloudflared":
+            return FakeProc(
+                [
+                    "ERR failed to unmarshal quick Tunnel\n",
+                    "failed to request quick Tunnel: quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed\n",
+                ],
+                1,
+            )
+        port = cmd[-2].split(":")[-1]
+        sub = "web8189" if port == "8189" else "setup8192"
+        return FakeProc(
+            [
+                "authenticated as anonymous user\n",
+                f"{sub}.lhr.life tunneled with tls termination, https://{sub}.lhr.life\n",
+            ],
+            None,
+        )
+
+    monkeypatch.setattr(launch.subprocess, "Popen", fake_popen)
+
+    endpoints = launch.expose_webui_endpoints({"COLAB_TUNNEL_MODE": "auto"})
+
+    assert endpoints.webui_url == "https://web8189.lhr.life"
+    assert endpoints.setup_url == "https://setup8192.lhr.life"
+    assert endpoints.allowed_origins == "web8189.lhr.life,setup8192.lhr.life"
+    # First port tries cloudflared (with 2 attempts), gets 429, then skips cloudflared for second port.
+    cloudflared_calls = [c for c in started_cmds if c[0] == "/opt/bin/cloudflared"]
+    ssh_calls = [c for c in started_cmds if c[0] == "/usr/bin/ssh"]
+    assert len(cloudflared_calls) == 2
+    assert len(ssh_calls) == 2
+    assert "nokey@localhost.run" in ssh_calls[0]
+    assert "-R" in ssh_calls[0]
+    assert "80:127.0.0.1:8189" in ssh_calls[0]
+
+
+def test_colab_proxy_survives_public_tunnel_429_and_ssh_failure(monkeypatch):
+    from colab import launch
+
+    monkeypatch.setattr(
+        launch,
+        "discover_colab_proxy_url",
+        lambda port: f"https://proxy-{port}.colab.googleusercontent.com",
+    )
+    monkeypatch.setattr(launch, "ensure_cloudflared", lambda: Path("/opt/bin/cloudflared"))
+    monkeypatch.setattr(
+        launch,
+        "_start_tunnel",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            launch.CloudflaredRateLimitError("status 429: Tunnelstore request failed")
+        ),
+    )
+    monkeypatch.setattr(
+        launch,
+        "_start_localhostrun_tunnel",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("ssh failed")),
+    )
+
+    endpoints = launch.expose_webui_endpoints(
+        {"COLAB_TUNNEL_MODE": "auto", "COLAB_PUBLIC_TUNNEL": "1"}
+    )
+    assert endpoints.webui_url == "https://proxy-8189.colab.googleusercontent.com"
+    assert endpoints.setup_url == "https://proxy-8192.colab.googleusercontent.com"
+    assert endpoints.tunnels == []
+    assert endpoints.allowed_origins == (
+        "proxy-8189.colab.googleusercontent.com,proxy-8192.colab.googleusercontent.com"
+    )
+
+
+def test_localhostrun_url_extraction_and_tunnel_mode_validation():
+    from colab import launch
+
+    assert launch.extract_localhostrun_url("See https://localhost.run/docs/intro") is None
+    assert launch.extract_localhostrun_url("Manage at https://admin.localhost.run") is None
+    assert (
+        launch.extract_localhostrun_url(
+            "\x1b[32mabc123.lhr.life tunneled with tls termination, https://ABC123.lhr.life\x1b[0m"
+        )
+        == "https://abc123.lhr.life"
+    )
+    assert (
+        launch.extract_localhostrun_url("your url is: https://happy-owl-9.localhost.run")
+        == "https://happy-owl-9.localhost.run"
+    )
+    assert (
+        launch.extract_localhostrun_url("tunnel: https://node-42.lhrtunnel.link")
+        == "https://node-42.lhrtunnel.link"
+    )
+    assert launch.is_cloudflared_rate_limited("quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed") is True
+    assert launch.is_cloudflared_rate_limited("connected on port 4290") is False
+
+    assert launch.get_tunnel_mode({}) == "auto"
+    assert launch.get_tunnel_mode({"COLAB_TUNNEL_MODE": " COLAB "}) == "colab"
+    try:
+        launch.get_tunnel_mode({"COLAB_TUNNEL_MODE": "invalid"})
+    except ValueError as exc:
+        assert "COLAB_TUNNEL_MODE" in str(exc)
+    else:
+        raise AssertionError("Expected ValueError for invalid COLAB_TUNNEL_MODE")
+
+
+def test_server_colab_proxy_origin_forwarded_proto_and_cookies(monkeypatch):
+    import server
+
+    monkeypatch.setenv(
+        "WEBUI_ALLOWED_ORIGINS",
+        "https://proxy-8189.colab.googleusercontent.com/,https://proxy-8192.colab.googleusercontent.com",
+    )
+
+    ok_8192, sent_8192 = _make_handler(
+        8192,
+        {
+            "Host": "127.0.0.1:8192",
+            "Origin": "https://proxy-8192.colab.googleusercontent.com",
+            "Referer": "https://proxy-8192.colab.googleusercontent.com/?surface=setup",
+            "X-Forwarded-Proto": "https",
+        },
+    )
+    assert ok_8192._origin_kontrol() is True
+    assert sent_8192 == []
+    assert "; Secure" in ok_8192._oturum_cerezi("tok")[0][1]
+    assert "; Secure" in ok_8192._cerez_sil()[0][1]
+
+    downgraded, sent_downgraded = _make_handler(
+        8189,
+        {
+            "Host": "proxy-8189.colab.googleusercontent.com",
+            "Origin": "http://proxy-8189.colab.googleusercontent.com",
+            "X-Forwarded-Proto": "https",
+        },
+    )
+    assert downgraded._origin_kontrol() is False
+    assert sent_downgraded[0][0] == 403
+
+    local_http, _ = _make_handler(8189, {"Host": "127.0.0.1:8189"})
+    assert "; Secure" not in local_http._oturum_cerezi("tok")[0][1]
+    assert "; Secure" not in local_http._cerez_sil()[0][1]
