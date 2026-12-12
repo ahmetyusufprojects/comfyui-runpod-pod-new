@@ -1142,7 +1142,8 @@ RUNPOD_VIDEO_PROMPT_CTX = 16384
 
 def _llm_istek_baglami(ayar, tur, req):
     """Keep long RunPod video prompts inside the model context without saving a user setting."""
-    profile = req.get("llm_model") or ayar.get("llm_model")
+    profile = req.get("llm_model") or ayar.get("llm_model") or (
+        "llm_26b" if RUNPOD_MODE else "llama")
     tuning = (ayar.get("llm_model_tuning") or {}).get(profile, {})
     try:
         context = int(tuning.get("context") or ayar.get("llm_ctx") or
@@ -1694,7 +1695,7 @@ def _vram_bos_mb():
     except Exception:
         pass
     try:
-        bilgi = comfy_get_json("/system_stats")
+        bilgi = comfy_get_json("/system_stats", timeout=5)
         cihazlar = bilgi.get("devices") or []
         if not cihazlar:
             return None
@@ -1731,7 +1732,7 @@ def _comfy_bosalti_ve_dogrula(job=None, zorla=False):
     if not zorla and vram_bos is not None and vram_bos >= gerekli_vram:
         return True, ""
     try:
-        comfy_kuyruk = comfy_get_json("/queue")
+        comfy_kuyruk = comfy_get_json("/queue", timeout=5)
     except Exception as e:
         return False, "ComfyUI kuyrugu dogrulanamadi; bellek bosaltilmadi: %s" % e
     if comfy_kuyruk.get("queue_running") or comfy_kuyruk.get("queue_pending"):
@@ -1743,7 +1744,8 @@ def _comfy_bosalti_ve_dogrula(job=None, zorla=False):
         status, _ = comfy_request(
             "POST", "/free",
             body=json.dumps({"unload_models": True, "free_memory": True}).encode("utf-8"),
-            headers={"Content-Type": "application/json"})
+            headers={"Content-Type": "application/json"},
+            timeout=10)
         if status != 200:
             return False, "ComfyUI bellek bosaltma istegi basarisiz (%s)" % status
     except Exception as e:

@@ -345,6 +345,19 @@ _calisan_profile = None
 _calisan_signature = None
 
 
+def _resolve_mtp_state(config, mtp_enabled=None):
+    """Return (mtp_path, mtp_embedded) for a profile without clobbering running state."""
+    enabled = MTP_ENABLED if mtp_enabled is None else bool(mtp_enabled)
+    if not enabled:
+        return None, False
+    mtp = (config or {}).get("mtp")
+    if mtp and os.path.isfile(mtp):
+        return mtp, False
+    if (config or {}).get("mtp_embedded"):
+        return None, True
+    return None, False
+
+
 def model_ayarla(profile):
     """Select a RunPod LLM profile; the server restarts on its next queued job."""
     global MODEL_PATH, MMPROJ_PATH, MODEL_BEYIT, MMPROJ_BEYIT
@@ -364,8 +377,8 @@ def model_ayarla(profile):
     GPU_DEVICE, GPU_KATMAN = config["gpu_device"], str(config["gpu_layers"])
     CTX = int(config.get("context") or 8192)
     _ACTIVE_PROFILE = profile
-    _ACTIVE_MTP_PATH = None
-    _ACTIVE_MTP_EMBEDDED = bool(config.get("mtp_embedded"))
+    if not (_calisan_profile == profile and _surec_yasiyor(_pid_oku())):
+        _ACTIVE_MTP_PATH, _ACTIVE_MTP_EMBEDDED = _resolve_mtp_state(config)
     if not MMPROJ_PATH:
         # A text-only profile must not inherit the previous model's vision path.
         MULTIMODAL_ENABLED = False
@@ -788,8 +801,13 @@ def _hazir_bekle(pid, baslama, iptal=None):
     return None
 
 
+_GPU_BACKEND_CACHE_LOCK = threading.Lock()
+_GPU_BACKEND_CACHE = None
+
+
 def _gpu_backend_dogrula(iptal=None):
     """RunPod must see a CUDA device; never quietly fall back to CPU."""
+    global _GPU_BACKEND_CACHE
     if os.name == "nt":
         return
     _iptal_kontrolu(iptal)
@@ -798,6 +816,15 @@ def _gpu_backend_dogrula(iptal=None):
             f"llama-server ikili dosyası bulunamadı ({LLAMA_SERVER}); kurulum kontrol edilmeli.",
             "surec",
         )
+    try:
+        st = os.stat(LLAMA_SERVER)
+        cache_key = (os.path.abspath(LLAMA_SERVER), st.st_size, st.st_mtime_ns, GPU_DEVICE)
+    except OSError:
+        cache_key = None
+    if cache_key is not None:
+        with _GPU_BACKEND_CACHE_LOCK:
+            if _GPU_BACKEND_CACHE == cache_key:
+                return
     proc = None
     try:
         proc = subprocess.Popen(
@@ -836,6 +863,9 @@ def _gpu_backend_dogrula(iptal=None):
     if not re.search(r"(?m)^\s*" + re.escape(GPU_DEVICE) + r":", output or ""):
         raise LLMHatasi("llama-server " + GPU_DEVICE +
                         " GPU'sunu göremedi; CPU ile yavaş çalışması engellendi.", "surec")
+    if cache_key is not None:
+        with _GPU_BACKEND_CACHE_LOCK:
+            _GPU_BACKEND_CACHE = cache_key
 
 
 def _linux_llama_command(pid):
@@ -910,7 +940,7 @@ def baslat(*, gpu_hazirla=None, iptal=None):
             _llm_dbg("GPU kullanmayan eski llama süreci GPU ayarlarıyla yenileniyor")
         else:
             if sahibi is not None:
-                _pid_yaz(sahibi)
+                _pid_yaz(sahibi, _calisan_ctx or CTX)
             signature = _runtime_signature()
             if _calisan_signature != signature:
                 _llm_dbg("baslat_ayarlar_degisti_yeniden_yukleniyor")

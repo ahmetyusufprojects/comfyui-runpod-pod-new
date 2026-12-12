@@ -7,8 +7,8 @@ import uuid
 COMFY = os.environ.get("COMFYUI_URL", "127.0.0.1:8188").replace("http://", "").rstrip("/")
 
 
-def comfy_request(method, path, body=None, headers=None):
-    conn = http.client.HTTPConnection(COMFY, timeout=60)
+def comfy_request(method, path, body=None, headers=None, timeout=60):
+    conn = http.client.HTTPConnection(COMFY, timeout=timeout)
     conn.request(method, path, body=body, headers=headers or {})
     resp = conn.getresponse()
     data = resp.read()
@@ -16,17 +16,18 @@ def comfy_request(method, path, body=None, headers=None):
     return resp.status, data
 
 
-def comfy_get_json(path):
-    status, data = comfy_request("GET", path)
+def comfy_get_json(path, timeout=60):
+    status, data = comfy_request("GET", path, timeout=timeout)
     if status != 200:
         raise RuntimeError("ComfyUI GET %s -> %s: %s" % (path, status, data[:300]))
     return json.loads(data.decode("utf-8"))
 
 
-def comfy_post_json(path, obj):
+def comfy_post_json(path, obj, timeout=60):
     body = json.dumps(obj).encode("utf-8")
     status, data = comfy_request("POST", path, body=body,
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json"},
+                                 timeout=timeout)
     if status != 200:
         raise RuntimeError("ComfyUI POST %s -> %s: %s" % (path, status, data[:500]))
     return json.loads(data.decode("utf-8"))

@@ -186,3 +186,127 @@ def test_missing_llama_server_binary_fails_fast_with_clear_error(monkeypatch, tm
         llm._gpu_backend_dogrula()
     assert exc_info.value.kod == "surec"
     assert "bulunamadı" in str(exc_info.value)
+
+
+def test_consecutive_llm_requests_keep_server_warm_with_mtp(monkeypatch, tmp_path):
+    """Consecutive RunPod LLM jobs with an MTP sidecar must not unload/reload the model."""
+    model_file = tmp_path / "model.gguf"
+    mtp_file = tmp_path / "mtp.gguf"
+    pid_file = tmp_path / "llm.pid"
+    log_file = tmp_path / "llm.log"
+    model_file.write_bytes(b"gguf-main")
+    mtp_file.write_bytes(b"gguf-mtp")
+
+    profiles = {
+        "llm_26b": {
+            "model": str(model_file),
+            "mmproj": None,
+            "model_identity": "llm_26b Gemma4-26B-MTP",
+            "model_size": None,
+            "model_sha256": None,
+            "mmproj_size": None,
+            "mmproj_sha256": None,
+            "mtp": str(mtp_file),
+            "mtp_embedded": True,
+            "mtp_size": None,
+            "mtp_sha256": None,
+            "gpu_device": "CUDA0",
+            "gpu_layers": "all",
+            "context": 8192,
+            "reasoning": "on",
+            "label": "Gemma 4 26B",
+        }
+    }
+
+    monkeypatch.setattr(llm, "RUNPOD_MODE", True)
+    monkeypatch.setattr(llm, "_RUNPOD_PROFILES", profiles)
+    monkeypatch.setattr(llm, "_refresh_runpod_profiles", lambda: None)
+    monkeypatch.setattr(llm, "PID_PATH", str(pid_file))
+    monkeypatch.setattr(llm, "LOG_PATH", str(log_file))
+    monkeypatch.setattr(llm, "_gpu_backend_dogrula", lambda iptal=None: None)
+    monkeypatch.setattr(llm, "_dosyalari_isit", lambda iptal=None: 0)
+    monkeypatch.setattr(llm, "_gpu_sureci_mi", lambda pid: True)
+    monkeypatch.setattr(llm, "_calisan_ctx", None)
+    monkeypatch.setattr(llm, "_calisan_profile", None)
+    monkeypatch.setattr(llm, "_calisan_signature", None)
+
+    running = {"alive": False, "popen_calls": 0, "stop_calls": 0}
+
+    class _FakeProc:
+        pid = 616161
+
+        def poll(self):
+            return None if running["alive"] else 0
+
+    def _fake_popen(*args, **kwargs):
+        running["popen_calls"] += 1
+        running["alive"] = True
+        return _FakeProc()
+
+    def _fake_durdur():
+        running["stop_calls"] += 1
+        running["alive"] = False
+
+    monkeypatch.setattr(llm.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(llm, "durdur", _fake_durdur)
+    monkeypatch.setattr(llm, "_surec_yasiyor", lambda pid: running["alive"] and pid == 616161)
+    monkeypatch.setattr(llm, "_port_sahibi", lambda: 616161 if running["alive"] else None)
+    monkeypatch.setattr(llm, "_saglik", lambda saniye=3: "ok" if running["alive"] else None)
+
+    # First request: cold start
+    llm.model_ayarla("llm_26b")
+    llm.ayarlarini_uygula({}, "llm_26b")
+    llm.baglam_ayarla(8192)
+    assert llm.baglam_degisti() is False
+    llm.baslat()
+    assert running["popen_calls"] == 1
+    assert running["stop_calls"] == 0
+
+    # Second consecutive request: same profile and settings must stay warm
+    llm.model_ayarla("llm_26b")
+    llm.ayarlarini_uygula({}, "llm_26b")
+    llm.baglam_ayarla(8192)
+    assert llm.baglam_degisti() is False
+    warm_ms = llm.baslat()
+    assert warm_ms == 0
+    assert running["popen_calls"] == 1
+    assert running["stop_calls"] == 0
+    assert llm._pid_ctx_oku() == 8192
+
+
+def test_gpu_backend_dogrula_caches_per_binary_and_invalidates_on_change(monkeypatch, tmp_path):
+    """_gpu_backend_dogrula caches CUDA verification per binary stat and re-runs if binary changes."""
+    if llm.os.name == "nt":
+        pytest.skip("Linux/Colab binary check")
+    binary = tmp_path / "llama-server"
+    binary.write_bytes(b"v1")
+
+    monkeypatch.setattr(llm, "LLAMA_SERVER", str(binary))
+    monkeypatch.setattr(llm, "GPU_DEVICE", "CUDA0")
+    monkeypatch.setattr(llm, "_GPU_BACKEND_CACHE", None)
+
+    calls = {"count": 0}
+
+    class _FakeListProc:
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def communicate(self):
+            return "ggml_cuda_init: found 1 CUDA devices:\n  CUDA0: NVIDIA L4\n", ""
+
+    def _fake_popen(*args, **kwargs):
+        calls["count"] += 1
+        return _FakeListProc()
+
+    monkeypatch.setattr(llm.subprocess, "Popen", _fake_popen)
+
+    llm._gpu_backend_dogrula()
+    llm._gpu_backend_dogrula()
+    assert calls["count"] == 1
+
+    # Updating the binary invalidates the cache
+    binary.write_bytes(b"v2-updated-binary")
+    llm._gpu_backend_dogrula()
+    assert calls["count"] == 2
