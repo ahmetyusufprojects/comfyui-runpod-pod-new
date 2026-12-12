@@ -1206,12 +1206,12 @@ def test_system_cache_comfy_runtime_excludes_models_and_preserves_symlink(tmp_pa
         expected_ref="ref-123",
     )
     assert restored is True
-    launch.setup_models_symlink(comfy_root, drive_mount)
+    launch.setup_local_models_dir(comfy_root, drive_mount)
     assert (comfy_root / ".pod-ready").read_text(encoding="utf-8") == "ref-123"
     assert (comfy_root / "custom_nodes" / "seedvr2_videoupscaler" / "node.py").is_file()
     assert (runtime_root / "comfy-venv" / "lib_marker.txt").read_text(encoding="utf-8") == "torch-2.11\n"
-    assert (comfy_root / "models").is_symlink()
-    assert (comfy_root / "models").resolve() == drive_models.resolve()
+    assert not (comfy_root / "models").is_symlink()
+    assert (comfy_root / "models").is_dir()
     assert heavy.read_bytes() == b"huge-weights-stay-on-drive"
 
 

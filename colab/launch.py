@@ -554,28 +554,20 @@ def ensure_frontend_dist(volume_mount: Path) -> None:
     print(f"[colab] Frontend önbelleğe kaydedildi: {archive_path}", flush=True)
 
 
-def setup_models_symlink(comfy_root: Path, volume_mount: Path) -> None:
-    """Symlink COMFYUI_ROOT/models to Google Drive when PERSIST_MODELS_ON_DRIVE=1."""
-    if os.environ.get("PERSIST_MODELS_ON_DRIVE", "1") == "0":
-        return
-    drive_models = volume_mount / "models"
-    drive_models.mkdir(parents=True, exist_ok=True)
+def setup_local_models_dir(comfy_root: Path, volume_mount: Path) -> Path:
+    """Ensure COMFYUI_ROOT/models is a real local SSD directory (never a Drive FUSE symlink)."""
     comfy_root.mkdir(parents=True, exist_ok=True)
-    models_link = comfy_root / "models"
-    if models_link.is_symlink():
-        if models_link.resolve() == drive_models.resolve():
-            return
-        models_link.unlink()
-    elif models_link.exists():
-        if models_link.is_dir():
-            for child in models_link.iterdir():
-                target = drive_models / child.name
-                if not target.exists():
-                    shutil.move(str(child), str(target))
-            shutil.rmtree(models_link)
-        else:
-            models_link.unlink()
-    models_link.symlink_to(drive_models)
+    models_dir = comfy_root / "models"
+    if models_dir.is_symlink() or models_dir.is_file():
+        models_dir.unlink()
+    models_dir.mkdir(parents=True, exist_ok=True)
+    if os.environ.get("PERSIST_MODELS_ON_DRIVE", "1") != "0":
+        (volume_mount / "models").mkdir(parents=True, exist_ok=True)
+    return models_dir
+
+
+# Backward-compatible alias for older callers/tests.
+setup_models_symlink = setup_local_models_dir
 
 
 def _read_colab_secret(name: str) -> str:
@@ -1208,6 +1200,7 @@ def build_server_env(
     defaults = {
         "WEBUI_SETUP_PASSWORDLESS": "1",
         "WEBUI_AUTO_DOWNLOAD": "0",
+        "COLAB_AUTO_STAGE_DRIVE_MODELS": "1",
     }
     for key, value in defaults.items():
         env.setdefault(key, value)
@@ -1256,6 +1249,9 @@ def build_server_env(
     )
     if drive_scan_root:
         env["POD_DRIVE_SCAN_ROOT"] = drive_scan_root
+    drive_models_candidate = Path(volume_mount) / "models"
+    if env.get("PERSIST_MODELS_ON_DRIVE", "1") != "0" or drive_models_candidate.is_dir():
+        env.setdefault("COLAB_DRIVE_MODELS_DIR", str(drive_models_candidate))
     return env
 
 
@@ -1370,7 +1366,7 @@ def main() -> int:
     print(format_hardware_banner(hw_profile, volume_mount), flush=True)
 
     restore_runtime_layers(system_cache_dir, runtime_root)
-    setup_models_symlink(runtime_root / "ComfyUI", volume_mount)
+    setup_local_models_dir(runtime_root / "ComfyUI", volume_mount)
     resolve_secrets()
 
     tunnels: list[subprocess.Popen] = []

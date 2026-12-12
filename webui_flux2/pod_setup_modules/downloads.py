@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import threading
 import time
 import urllib.parse
 
@@ -20,6 +21,18 @@ except ImportError:
 _RETRY_BACKOFF_SECONDS = (5, 15, 30)
 _GIB = 1024 * 1024 * 1024
 _REAL_TIME_SLEEP = time.sleep
+_FALLBACK_SYNC_LOCK = threading.Lock()
+_FALLBACK_SYNC_QUEUE: list[dict] = []
+_FALLBACK_SYNC_THREAD: threading.Thread | None = None
+_FALLBACK_SYNC_STATE: dict = {
+    "active": False,
+    "queued": [],
+    "current_name": None,
+    "copied": 0,
+    "total": 0,
+    "rate_mb_s": None,
+    "error": None,
+}
 
 
 def _which(binary: str) -> str | None:
@@ -75,6 +88,215 @@ def _civitai_rejected_token_message() -> str:
     if is_colab_mode():
         return "Civitai model erişimi reddedildi; Colab Secrets (🔑) bölümündeki CIVITAI_TOKEN ayarını kontrol edin."
     return "Civitai model erişimi reddedildi; Pod Secret ayarını kontrol edin."
+
+
+def _drive_models_dir() -> Path | None:
+    """Return the Google Drive cold archive models directory in Colab mode, if configured."""
+    if not is_colab_mode():
+        return None
+    raw = (_ctx.os.environ.get("COLAB_DRIVE_MODELS_DIR") or "").strip()
+    if not raw:
+        return None
+    return Path(raw)
+
+
+def _sync_refs():
+    lock = getattr(_ctx, "_drive_sync_lock", None)
+    queue = getattr(_ctx, "_drive_sync_queue", None)
+    state = getattr(_ctx, "_drive_sync_state", None)
+    if lock is not None and queue is not None and state is not None:
+        return lock, queue, state
+    return _FALLBACK_SYNC_LOCK, _FALLBACK_SYNC_QUEUE, _FALLBACK_SYNC_STATE
+
+
+def drive_sync_status() -> dict:
+    """Return a snapshot of the background SSD -> Google Drive archive sync worker."""
+    lock, _queue, state = _sync_refs()
+    with lock:
+        return {
+            "active": bool(state.get("active")),
+            "queued": list(state.get("queued") or []),
+            "current_name": state.get("current_name"),
+            "copied": int(state.get("copied") or 0),
+            "total": int(state.get("total") or 0),
+            "rate_mb_s": state.get("rate_mb_s"),
+            "error": state.get("error"),
+        }
+
+
+def _drive_sync_worker() -> None:
+    global _FALLBACK_SYNC_THREAD
+    lock, queue, state = _sync_refs()
+    while True:
+        with lock:
+            if not queue:
+                state["active"] = False
+                state["queued"] = []
+                state["current_name"] = None
+                state["copied"] = 0
+                state["total"] = 0
+                state["rate_mb_s"] = None
+                if hasattr(_ctx, "_drive_sync_thread"):
+                    _ctx._drive_sync_thread = None
+                else:
+                    _FALLBACK_SYNC_THREAD = None
+                return
+            job = queue.pop(0)
+            source = Path(job["source"])
+            dest = Path(job["dest"])
+            file = job["file"]
+            total = source.stat().st_size if source.is_file() else int(file.get("size") or 0)
+            state["active"] = True
+            state["queued"] = [item["name"] for item in queue]
+            state["current_name"] = job["name"]
+            state["copied"] = 0
+            state["total"] = total
+            state["rate_mb_s"] = None
+            state["error"] = None
+
+        tmp_dest = dest.with_name(dest.name + ".tmp")
+        try:
+            if not source.is_file():
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            copied = 0
+            previous_copied = 0
+            last_report = time.monotonic()
+            with source.open("rb") as src_stream, tmp_dest.open("wb") as dst_stream:
+                while True:
+                    chunk = src_stream.read(_VERIFY_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    dst_stream.write(chunk)
+                    copied += len(chunk)
+                    now = time.monotonic()
+                    if now - last_report >= 0.5:
+                        rate = max(0, copied - previous_copied) / max(now - last_report, 0.001) / (1024 * 1024)
+                        with lock:
+                            state["copied"] = copied
+                            state["rate_mb_s"] = round(rate, 2)
+                        last_report = now
+                        previous_copied = copied
+                dst_stream.flush()
+            os.replace(tmp_dest, dest)
+            _write_verification(dest, file)
+            with lock:
+                state["copied"] = copied
+            _log_line(f"[pod-setup] Drive arşivine yedeklendi: {job['name']}")
+        except Exception as exc:
+            tmp_dest.unlink(missing_ok=True)
+            with lock:
+                state["error"] = f"{job['name']}: {type(exc).__name__}"
+            _log_line(f"[pod-setup] UYARI: Drive arşivine yedeklenemedi ({job['name']}: {type(exc).__name__}).")
+
+
+def _enqueue_drive_sync(source_path: Path, file: dict) -> bool:
+    """Queue a non-blocking background copy from local SSD to Google Drive archive."""
+    if not is_colab_mode():
+        return False
+    if _ctx.os.environ.get("PERSIST_MODELS_ON_DRIVE", "1") == "0":
+        return False
+    drive_dir = _drive_models_dir()
+    if drive_dir is None:
+        return False
+    dest = drive_dir / file["dir"] / file["name"]
+    if _resolve_path_safe(dest) == _resolve_path_safe(source_path):
+        return False
+    if dest.is_file() and _size_matches(dest, file) and _model_verified(dest, file):
+        return False
+
+    lock, queue, state = _sync_refs()
+    job_key = (file["dir"], file["name"])
+    with lock:
+        if state.get("active") and state.get("current_name") == file["name"]:
+            return False
+        if any((item["file"]["dir"], item["file"]["name"]) == job_key for item in queue):
+            return False
+        queue.append({
+            "source": str(source_path),
+            "dest": str(dest),
+            "file": dict(file),
+            "name": file["name"],
+        })
+        state["queued"] = [item["name"] for item in queue]
+        current_thread = getattr(_ctx, "_drive_sync_thread", _FALLBACK_SYNC_THREAD)
+        if current_thread is None or not current_thread.is_alive():
+            worker = threading.Thread(target=_drive_sync_worker, name="colab-drive-sync", daemon=True)
+            if hasattr(_ctx, "_drive_sync_thread"):
+                _ctx._drive_sync_thread = worker
+            else:
+                globals()["_FALLBACK_SYNC_THREAD"] = worker
+            worker.start()
+    return True
+
+
+def _stage_from_drive(drive_source: Path, target: Path, file: dict, cancel, group: str) -> bool:
+    """Copy a model file from Google Drive archive to local SSD with progress and single-pass verification."""
+    if not drive_source.is_file() or not _size_matches(drive_source, file):
+        return False
+    verified_fn = getattr(_ctx, "_model_verified", _model_verified)
+    drive_verified = bool(verified_fn(drive_source, file))
+    expected = (file.get("sha256") or "").strip().lower()
+    verify_sha256 = bool(expected) and not drive_verified
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dest = target.with_name(target.name + ".tmp")
+    total = drive_source.stat().st_size
+    copied = 0
+    previous_copied = 0
+    started = _ctx.time.monotonic()
+    last_report = started
+    hasher = _ctx.hashlib.sha256() if verify_sha256 else None
+    stage_label = "Google Drive'dan yerel SSD'ye aktarılıyor"
+    _ctx._progress(group, stage_label, name=file["name"], downloaded=0, total=total, rate=None)
+    try:
+        with drive_source.open("rb") as src_stream, tmp_dest.open("wb") as dst_stream:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise _ctx.DownloadCancelled(
+                        "Model aktarımı iptal edildi; kaldığı yer korunup devam ettirilebilir."
+                    )
+                chunk = src_stream.read(_VERIFY_CHUNK_SIZE)
+                if not chunk:
+                    break
+                if hasher is not None:
+                    hasher.update(chunk)
+                dst_stream.write(chunk)
+                copied += len(chunk)
+                now = _ctx.time.monotonic()
+                if now - last_report >= 0.5:
+                    rate = max(0, copied - previous_copied) / max(now - last_report, 0.001) / (1024 * 1024)
+                    _ctx._progress(
+                        group,
+                        stage_label,
+                        name=file["name"],
+                        downloaded=copied,
+                        total=total,
+                        rate=round(rate, 2),
+                    )
+                    last_report = now
+                    previous_copied = copied
+            dst_stream.flush()
+            os.fsync(dst_stream.fileno())
+        if hasher is not None and hasher.hexdigest().lower() != expected:
+            tmp_dest.unlink(missing_ok=True)
+            _log_line(f"[pod-setup] Drive arşivi bütünlük doğrulaması başarısız: {file['name']}")
+            return False
+        os.replace(tmp_dest, target)
+        _ctx._write_verification(target, file)
+        elapsed = max(_ctx.time.monotonic() - started, 0.001)
+        _ctx._progress(
+            group,
+            stage_label,
+            name=file["name"],
+            downloaded=copied,
+            total=total,
+            rate=round(copied / elapsed / (1024 * 1024), 2),
+        )
+        return True
+    except BaseException:
+        tmp_dest.unlink(missing_ok=True)
+        raise
 
 
 def _is_drive_destination(target: Path) -> bool:
@@ -406,6 +628,7 @@ def _hf_resolve_url(file: dict) -> str:
 def _model(file, cancel, group):
     directory = _ctx.MODELS / file["dir"]
     target = directory / file["name"]
+    # Tier 1: Local SSD hit
     if target.is_file() and target.stat().st_size:
         verified_fn = getattr(_ctx, "_model_verified", _model_verified)
         if verified_fn(target, file) and _size_matches(target, file):
@@ -422,12 +645,26 @@ def _model(file, cancel, group):
             return
         target.unlink(missing_ok=True)
         _ctx._verification_file(target).unlink(missing_ok=True)
+
+    # Tier 2: Google Drive cold archive hit -> copy to local SSD
+    drive_dir = _drive_models_dir()
+    if drive_dir is not None:
+        drive_source = drive_dir / file["dir"] / file["name"]
+        if (
+            _resolve_path_safe(drive_source) != _resolve_path_safe(target)
+            and _stage_from_drive(drive_source, target, file, cancel, group)
+        ):
+            return
+
+    # Tier 3: Remote download directly to local SSD, then non-blocking Drive archive sync
     source_type = file.get("source") or "hf"
     if source_type == "civitai":
         _ctx._civitai_model(target, file, cancel, group)
+        _enqueue_drive_sync(target, file)
         return
     if source_type == "url":
         _ctx._url_model(target, file, cancel, group)
+        _enqueue_drive_sync(target, file)
         return
 
     use_stage, staged_part = _staging_plan(target, file)
@@ -517,6 +754,7 @@ except HfHubHTTPError as e:
                         if _promote_to_target(
                             aria2_part, target, file, cancel, group, use_stage=True, verify_sha256=True
                         ):
+                            _enqueue_drive_sync(target, file)
                             return
                     else:
                         _ctx._progress(
@@ -528,6 +766,7 @@ except HfHubHTTPError as e:
                         )
                         if _call_valid_model(aria2_part, file, cancel=cancel, group=group):
                             if _promote_to_target(aria2_part, target, file, cancel, group, use_stage=use_stage):
+                                _enqueue_drive_sync(target, file)
                                 return
                     aria2_part.unlink(missing_ok=True)
                 continue
@@ -663,11 +902,13 @@ except HfHubHTTPError as e:
                     )
                     if hf_verified:
                         if _promote_to_target(source, target, file, cancel, group, use_stage=use_stage):
+                            _enqueue_drive_sync(target, file)
                             return
                     elif use_stage and getattr(_ctx, "_valid_model", _valid_model) is _valid_model:
                         if _promote_to_target(
                             source, target, file, cancel, group, use_stage=True, verify_sha256=True
                         ):
+                            _enqueue_drive_sync(target, file)
                             return
                     else:
                         _ctx._progress(
@@ -679,6 +920,7 @@ except HfHubHTTPError as e:
                         )
                         if _call_valid_model(source, file, cancel=cancel, group=group):
                             if _promote_to_target(source, target, file, cancel, group, use_stage=use_stage):
+                                _enqueue_drive_sync(target, file)
                                 return
                     source.unlink(missing_ok=True)
                 break

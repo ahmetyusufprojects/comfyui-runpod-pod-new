@@ -156,14 +156,16 @@ def _build_comfy_flags(tier: str, vram_total_mb: int, ram_total_mb: int) -> tupl
         return "", []
     low_system_ram = 0 < ram_total_mb < 20480
     if tier == "t4":
-        return "--lowvram", ["--reserve-vram", "1.5", "--cache-none", "--fp16-vae"]
+        # T4 (15 GB VRAM / ~12.7 GB RAM): use ComfyUI's DynamicVRAM instead of --lowvram
+        # so the GPU uses ~14 GB VRAM dynamically rather than spilling half the model to RAM.
+        return "", ["--enable-dynamic-vram", "--reserve-vram", "1.0", "--cache-none", "--fp16-vae"]
     if tier == "l4":
         args = (
-            ["--reserve-vram", "1.5", "--cache-none", "--fp16-vae"]
+            ["--enable-dynamic-vram", "--reserve-vram", "1.0", "--cache-none", "--fp16-vae"]
             if low_system_ram
-            else ["--reserve-vram", "1.2", "--cache-lru", "2"]
+            else ["--enable-dynamic-vram", "--reserve-vram", "1.0", "--cache-lru", "2"]
         )
-        return "--normalvram", args
+        return "", args
     if tier == "a100":
         args = (
             ["--reserve-vram", "1.5", "--cache-none", "--fp16-vae"]
@@ -173,18 +175,21 @@ def _build_comfy_flags(tier: str, vram_total_mb: int, ram_total_mb: int) -> tupl
         return "--highvram", args
 
     # generic_gpu
-    if vram_total_mb < 16000:
-        vram_flag = "--lowvram"
-    elif vram_total_mb < 34000:
-        vram_flag = "--normalvram"
-    else:
+    if vram_total_mb >= 34000:
         vram_flag = "--highvram"
+        extra = (
+            ["--reserve-vram", "1.5", "--cache-none", "--fp16-vae"]
+            if low_system_ram
+            else ["--reserve-vram", "1.5"]
+        )
+        return vram_flag, extra
+    reserve = "0.8" if 0 < vram_total_mb < 10000 else "1.0"
     extra = (
-        ["--reserve-vram", "1.5", "--cache-none", "--fp16-vae"]
+        ["--enable-dynamic-vram", "--reserve-vram", reserve, "--cache-none", "--fp16-vae"]
         if (low_system_ram or vram_total_mb < 20000)
-        else ["--reserve-vram", "1.2"]
+        else ["--enable-dynamic-vram", "--reserve-vram", reserve]
     )
-    return vram_flag, extra
+    return "", extra
 
 
 def _build_llm_defaults(tier: str, vram_total_mb: int, cpu_count: int) -> dict[str, Any]:

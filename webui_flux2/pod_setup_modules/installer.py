@@ -3,6 +3,7 @@
 Shared runtime state and public compatibility API live in pod_setup.
 """
 
+from pathlib import Path
 import pod_setup as _ctx
 
 try:
@@ -75,6 +76,111 @@ def start_order(groups):
             _ctx._thread = _ctx.threading.Thread(target=_ctx._run, name="pod-setup", daemon=True)
             _ctx._thread.start()
     return added
+
+
+_COLAB_PRELOAD_PRIORITY = ("zimage", "flux", "llm_4b")
+_COLAB_SSD_RESERVE_BYTES = 10 * 1024 * 1024 * 1024  # 10 GiB
+
+
+def _probe_ssd_free_bytes(path) -> int | None:
+    probe = Path(path)
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    if not probe.exists():
+        probe = Path("/")
+    try:
+        return int(_ctx.shutil.disk_usage(probe).free)
+    except OSError:
+        return None
+
+
+def auto_stage_drive_models(*, reserve_bytes: int = _COLAB_SSD_RESERVE_BYTES) -> list[str]:
+    """Scan COLAB_DRIVE_MODELS_DIR and enqueue Drive-cached groups to local SSD in priority order."""
+    if not is_colab_mode() or not _ctx._ready:
+        return []
+    if _ctx.os.environ.get("COLAB_AUTO_STAGE_DRIVE_MODELS", "1") == "0":
+        return []
+    drive_raw = (_ctx.os.environ.get("COLAB_DRIVE_MODELS_DIR") or "").strip()
+    if not drive_raw:
+        return []
+    drive_dir = Path(drive_raw)
+    if not drive_dir.is_dir():
+        return []
+
+    def _file_on_drive(file_spec: dict) -> tuple[bool, int]:
+        candidate = drive_dir / file_spec["dir"] / file_spec["name"]
+        if not candidate.is_file():
+            return False, 0
+        try:
+            actual = candidate.stat().st_size
+        except OSError:
+            return False, 0
+        if actual <= 0:
+            return False, 0
+        expected = int(file_spec.get("size") or 0)
+        if expected > 0 and actual != expected:
+            return False, 0
+        return True, actual
+
+    def _file_on_ssd(file_spec: dict) -> bool:
+        target = _ctx.MODELS / file_spec["dir"] / file_spec["name"]
+        return bool(_ctx._model_present(target) and _ctx._model_verified(target, file_spec))
+
+    def _group_drive_cached(group_id: str) -> bool:
+        item = _ctx.CATALOG.get(group_id) or {}
+        for file_spec in item.get("files") or []:
+            if file_spec.get("optional"):
+                continue
+            if _file_on_ssd(file_spec):
+                continue
+            ok, _ = _file_on_drive(file_spec)
+            if not ok:
+                return False
+        return True
+
+    def _group_needed_bytes(group_id: str) -> int:
+        total = 0
+        for dep in _ctx._bagimlilik_sirasi(group_id):
+            item = _ctx.CATALOG.get(dep) or {}
+            for file_spec in item.get("files") or []:
+                if file_spec.get("optional") or _file_on_ssd(file_spec):
+                    continue
+                ok, sz = _file_on_drive(file_spec)
+                if ok:
+                    total += sz
+        return total
+
+    ordered_groups = [g for g in _COLAB_PRELOAD_PRIORITY if g in _ctx.CATALOG]
+    for g in _ctx.CATALOG:
+        if g not in ordered_groups:
+            ordered_groups.append(g)
+
+    ssd_free = _probe_ssd_free_bytes(_ctx.MODELS)
+    staged: list[str] = []
+    for group in ordered_groups:
+        item = _ctx.CATALOG.get(group) or {}
+        if not item.get("enabled", True):
+            continue
+        if _ctx._installation_ready(group) and _ctx._group_files_verified(group):
+            continue
+        chain = _ctx._bagimlilik_sirasi(group)
+        if not all(_group_drive_cached(dep) for dep in chain):
+            continue
+        needed = _group_needed_bytes(group)
+        if ssd_free is not None and (ssd_free - needed) < reserve_bytes:
+            print(
+                f"[colab-preload] {group}: yerel SSD'de 10 GiB güvenlik payı kalmayacağı için otomatik aktarım atlandı.",
+                flush=True,
+            )
+            continue
+        added = start_order([group])
+        if added > 0:
+            staged.append(group)
+            if ssd_free is not None:
+                ssd_free = max(0, ssd_free - needed)
+    if staged:
+        print(f"[colab-preload] Drive arşivinden yerel SSD'ye aktarım sıraya alındı: {', '.join(staged)}", flush=True)
+    return staged
 
 
 def move(group, direction):

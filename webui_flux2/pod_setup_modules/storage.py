@@ -99,6 +99,16 @@ def prepare_data(data_root, accounts):
                 _ctx.start(group)
             except (ValueError, RuntimeError):
                 continue
+    if (is_colab_mode()
+            and getattr(_ctx, "CATALOG", None)
+            and _ctx.os.environ.get("COLAB_AUTO_STAGE_DRIVE_MODELS", "1") != "0"
+            and callable(getattr(_ctx, "auto_stage_drive_models", None))):
+        def _bg_preload():
+            try:
+                _ctx.auto_stage_drive_models()
+            except Exception as exc:
+                print(f"[colab-preload] UYARI: Drive ön yükleme hatası ({type(exc).__name__}).", flush=True)
+        _ctx.threading.Thread(target=_bg_preload, name="colab-preload", daemon=True).start()
 
 
 def validate_mount():
@@ -184,7 +194,83 @@ def storage_status():
     }
 
 
+def _drive_models_dir():
+    if not is_colab_mode():
+        return None
+    raw = (_ctx.os.environ.get("COLAB_DRIVE_MODELS_DIR") or "").strip()
+    return _ctx.Path(raw) if raw else None
+
+
+def _file_size_matches(path, file_spec):
+    try:
+        actual = path.stat().st_size
+    except OSError:
+        return False
+    if actual <= 0:
+        return False
+    expected = int(file_spec.get("size") or 0)
+    return expected <= 0 or actual == expected
+
+
+def _group_storage_info(group, drive_dir):
+    item = _ctx.CATALOG[group]
+    local_ready = _ctx._group_files_verified(group)
+    drive_cached = False
+    bytes_to_stage = 0
+
+    if drive_dir is not None:
+        all_on_drive = True
+        for file_spec in item["files"]:
+            if file_spec.get("optional"):
+                continue
+            local_path = _ctx.MODELS / file_spec["dir"] / file_spec["name"]
+            local_ok = _ctx._model_verified(local_path, file_spec)
+            drive_path = drive_dir / file_spec["dir"] / file_spec["name"]
+            drive_ok = drive_path.is_file() and _file_size_matches(drive_path, file_spec)
+            if not drive_ok:
+                all_on_drive = False
+            elif not local_ok:
+                try:
+                    bytes_to_stage += drive_path.stat().st_size
+                except OSError:
+                    bytes_to_stage += int(file_spec.get("size") or 0)
+        drive_cached = all_on_drive
+
+    if local_ready:
+        storage_tier = "local_ssd"
+    elif drive_cached:
+        storage_tier = "drive_archive"
+    else:
+        storage_tier = "remote"
+
+    estimated_stage_sec = 0
+    if not local_ready and drive_cached and bytes_to_stage > 0:
+        estimated_stage_sec = max(1, int(round((bytes_to_stage / (1024 ** 3)) * 14)))
+
+    return {
+        "drive_cached": drive_cached,
+        "local_ready": local_ready,
+        "storage_tier": storage_tier,
+        "estimated_stage_sec": estimated_stage_sec,
+    }
+
+
 def status():
+    drive_dir = _drive_models_dir()
+    drive_sync_fn = getattr(_ctx, "drive_sync_status", None)
+    drive_sync = (
+        drive_sync_fn()
+        if callable(drive_sync_fn)
+        else {
+            "active": False,
+            "queued": [],
+            "current_name": None,
+            "copied": 0,
+            "total": 0,
+            "rate_mb_s": None,
+            "error": None,
+        }
+    )
     with _ctx._lock:
         groups = []
         for group, item in _ctx.CATALOG.items():
@@ -197,9 +283,11 @@ def status():
                     and (_ctx._comfy_process is None or _ctx._comfy_process.poll() is not None)):
                 state, detail = "installed", "Model dosyaları hazır; ComfyUI yeniden başlatılabilir."
                 _ctx._state[group] = (state, detail)
+            tier_info = _group_storage_info(group, drive_dir)
             groups.append({"id": group, "ad": item["label"], "durum": state,
                            "ayrinti": detail, "engine": item["engine"],
                            "calisma_hazir": _ctx._runtime_available(group),
+                           **tier_info,
                            "dosyalar": [{"ad": file["name"],
                                          "toplam": file.get("size"),
                                          "opsiyonel": bool(file.get("optional")),
@@ -208,6 +296,7 @@ def status():
                            "bagimliliklar": list(item.get("depends_on", []))})
         return {"gruplar": groups, "aktif": _ctx._active, "sirada": list(_ctx._queue),
                 "ilerleme": dict(_ctx._active_progress), "hazir": _ctx._ready,
+                "drive_sync": drive_sync,
                 **_ctx.storage_status()}
 
 
@@ -227,6 +316,9 @@ def clear_rebuildable_storage():
     data_root = _ctx.Path(_ctx.os.environ.get("WEBUI_DATA_ROOT", str(root / "user-data"))).resolve()
     volume = _ctx.Path(_ctx.os.environ.get("POD_VOLUME_MOUNT", "/workspace")).resolve()
     protected.update((data_root, volume))
+    drive_models_raw = (_ctx.os.environ.get("COLAB_DRIVE_MODELS_DIR") or "").strip()
+    if drive_models_raw:
+        protected.add(_ctx.Path(drive_models_raw).resolve())
     model_root = _ctx.Path(_ctx.os.environ.get("POD_MODEL_STORAGE", str(root / "models"))).resolve()
 
     def overlaps(path, protected_path):

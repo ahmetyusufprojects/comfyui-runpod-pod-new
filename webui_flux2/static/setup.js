@@ -30,8 +30,14 @@ async function runAction(action, data) {
     draw(lastStatus);
   } catch(error) { showError(error.message); }
 }
+function formatStageEta(seconds) {
+  const sec = Math.max(1, Math.round(Number(seconds) || 0));
+  if (sec >= 60) return `~${Math.max(1, Math.round(sec / 60))} dk`;
+  return `~${sec} sn`;
+}
 function draw(info) {
   lastStatus=info;
+  const isColab=info.platform==='colab';
   const groups=info.gruplar||[], queued=info.sirada||[], active=info.aktif;
   const lookup=new Map(groups.map(group=>[group.id,group]));
   const list=$('groups'); list.replaceChildren();
@@ -39,12 +45,29 @@ function draw(info) {
     const card=document.createElement('article'); card.className='group';
     const head=document.createElement('div'); head.className='group-head';
     const title=document.createElement('h3'); title.textContent=item.ad;
+    const badges=document.createElement('div'); badges.className='group-badges';
+    if(isColab) {
+      const tierBadge=document.createElement('span'); tierBadge.className='tier-badge';
+      if(item.storage_tier==='local_ssd'||item.local_ready) {
+        tierBadge.textContent="SSD'de hazır";
+        tierBadge.classList.add('good');
+      } else if(item.storage_tier==='drive_archive'||item.drive_cached) {
+        const eta=formatStageEta(item.estimated_stage_sec||0);
+        tierBadge.textContent=`Drive'da hazır (${eta} SSD'ye aktar)`;
+        tierBadge.classList.add('drive');
+      } else {
+        tierBadge.textContent='İndirilebilir';
+        tierBadge.classList.add('remote');
+      }
+      badges.append(tierBadge);
+    }
     const badge=document.createElement('span'); badge.className='state';
     const state=item.durum||'idle'; badge.textContent=labels[state]||state;
     if(state==='ready'||state==='installed') badge.classList.add('good');
     if(state==='running'||state==='queued'||state==='paused') badge.classList.add('busy');
     if(state==='error'||state==='cancelled') badge.classList.add('bad');
-    head.append(title,badge); card.append(head);
+    badges.append(badge);
+    head.append(title,badges); card.append(head);
     const detail=document.createElement('p'); detail.className='detail'; detail.textContent=item.ayrinti||''; card.append(detail);
     if(item.bagimliliklar?.length) {
       const deps=document.createElement('p'); deps.className='deps';
@@ -66,7 +89,10 @@ function draw(info) {
     } else if(state==='ready'||state==='installed') {
       actions.append(button('Modeli kaldır','kaldir',{grup:item.id},false,'quiet'));
     } else {
-      actions.append(button(state==='error'||state==='cancelled'?'Yeniden dene':'Kuruluma ekle','hazirla',{grup:item.id}));
+      const idleLabel=isColab
+        ? ((item.drive_cached&&!item.local_ready)?"SSD'ye Yükle (Drive)":'İndir')
+        : 'Kuruluma ekle';
+      actions.append(button(state==='error'||state==='cancelled'?'Yeniden dene':idleLabel,'hazirla',{grup:item.id}));
       if(state==='error'||state==='cancelled') actions.append(button('Kısmi indirmeyi sil','kaldir',{grup:item.id},false,'quiet'));
     }
     card.append(actions); list.append(card);
@@ -83,6 +109,22 @@ function draw(info) {
     $('progressBar').style.width=known?`${Math.max(0,Math.min(100,100*downloaded/total))}%`:'12%';
     $('progressAmount').textContent=known?`${bytes(downloaded)} / ${bytes(total)}`:
       (Number.isFinite(downloaded)?`${bytes(downloaded)} indirildi · toplam boyut kaynakta belirtilmemiş`:'Kurulum adımı sürüyor…');
+  }
+  const driveSync=info.drive_sync;
+  const driveSyncPanel=$('driveSyncPanel');
+  if(driveSyncPanel) {
+    const syncActive=Boolean(isColab && driveSync && driveSync.active);
+    driveSyncPanel.hidden=!syncActive;
+    if(syncActive) {
+      $('driveSyncTitle').textContent="Drive'a yedekleniyor";
+      const extraQueued=driveSync.queued?.length?` (+${driveSync.queued.length} sırada)`:'';
+      $('driveSyncFile').textContent=(driveSync.current_name||'')+extraQueued;
+      $('driveSyncSpeed').textContent=Number.isFinite(driveSync.rate_mb_s)?`${driveSync.rate_mb_s.toFixed(1)} MiB/sn`:'';
+      const copied=Number(driveSync.copied), syncTotal=Number(driveSync.total);
+      const syncKnown=Number.isFinite(copied)&&Number.isFinite(syncTotal)&&syncTotal>0;
+      $('driveSyncBar').style.width=syncKnown?`${Math.max(0,Math.min(100,100*copied/syncTotal))}%`:'12%';
+      $('driveSyncAmount').textContent=syncKnown?`${bytes(copied)} / ${bytes(syncTotal)}`:'Google Drive arşivine aktarılıyor…';
+    }
   }
 }
 function switchView(id) {

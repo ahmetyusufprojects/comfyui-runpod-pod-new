@@ -132,8 +132,8 @@ def test_detect_hardware_t4(monkeypatch, tmp_path):
     assert profile.cpu_count == 2
     assert profile.ssd_free_mb == 80 * 1024
     assert profile.drive_free_mb == 150 * 1024
-    assert profile.comfy_vram_flag == "--lowvram"
-    assert profile.comfy_extra_args == ["--reserve-vram", "1.5", "--cache-none", "--fp16-vae"]
+    assert profile.comfy_vram_flag == ""
+    assert profile.comfy_extra_args == ["--enable-dynamic-vram", "--reserve-vram", "1.0", "--cache-none", "--fp16-vae"]
     assert profile.llm_defaults["default_model_group"] == "llm_4b"
     assert profile.llm_defaults["gpu_layers"] == "all"
     for blocked_group in ("video", "video_wan22", "llm_26b", "llm_qwen27b"):
@@ -163,8 +163,8 @@ def test_detect_hardware_l4(monkeypatch, tmp_path):
     profile = hardware.detect_hardware(runtime_root=runtime_dir, drive_path=drive_dir, force_refresh=True)
     assert profile.tier == "l4"
     assert profile.compute_cap == "8.9"
-    assert profile.comfy_vram_flag == "--normalvram"
-    assert profile.comfy_extra_args == ["--reserve-vram", "1.2", "--cache-lru", "2"]
+    assert profile.comfy_vram_flag == ""
+    assert profile.comfy_extra_args == ["--enable-dynamic-vram", "--reserve-vram", "1.0", "--cache-lru", "2"]
     assert profile.llm_defaults["default_model_group"] == "llm_26b"
     assert "llm_26b" in profile.recommended_groups
     assert "llm_26b" not in profile.warning_groups
@@ -221,5 +221,6 @@ def test_detect_hardware_cpu_and_generic_gpu(monkeypatch, tmp_path):
     )
     generic_profile = hardware.detect_hardware(runtime_root=runtime_dir, drive_path=drive_dir, force_refresh=True)
     assert generic_profile.tier == "generic_gpu"
-    assert generic_profile.comfy_vram_flag == "--lowvram"
+    assert generic_profile.comfy_vram_flag == ""
+    assert "--enable-dynamic-vram" in generic_profile.comfy_extra_args
     assert generic_profile.llm_defaults["default_model_group"] == "llm_4b"

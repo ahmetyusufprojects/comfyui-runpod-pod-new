@@ -52,6 +52,18 @@ _pause_requested = set()
 _active_process = None
 _active_progress = {}
 _last_console_progress = {}
+_drive_sync_lock = threading.Lock()
+_drive_sync_queue = []
+_drive_sync_thread = None
+_drive_sync_state = {
+    "active": False,
+    "queued": [],
+    "current_name": None,
+    "copied": 0,
+    "total": 0,
+    "rate_mb_s": None,
+    "error": None,
+}
 _comfy_process = None
 _data_lock = None
 _flex = None
@@ -149,6 +161,7 @@ from pod_setup_modules.installer import (
     _stop_process,
     _tree_size,
     _wait_comfy,
+    auto_stage_drive_models,
     cancel,
     move,
     pause,
@@ -167,5 +180,6 @@ from pod_setup_modules.downloads import (
     _valid_model,
     _verification_file,
     _write_verification,
+    drive_sync_status,
 )
 _validate_catalog()  # Validate schema-2 model catalog during startup.

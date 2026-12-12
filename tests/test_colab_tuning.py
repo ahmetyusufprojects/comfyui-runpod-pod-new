@@ -88,37 +88,39 @@ def test_launch_comfy_colab_tiers_and_cpu_error(monkeypatch, tmp_path):
 
     monkeypatch.setattr(ctx.subprocess, "Popen", fake_popen)
 
-    # T4: --lowvram, --reserve-vram 1.5, --cache-none, --fp16-vae, expandable_segments:True
+    # T4: DynamicVRAM (no --lowvram), --reserve-vram 1.0, --cache-none, --fp16-vae, expandable_segments:True
     t4 = _make_profile(
         "t4",
         15109,
-        "--lowvram",
-        ["--reserve-vram", "1.5", "--cache-none", "--fp16-vae"],
+        "",
+        ["--enable-dynamic-vram", "--reserve-vram", "1.0", "--cache-none", "--fp16-vae"],
         {"context": 4096, "threads": 2, "batch": 512, "ubatch": 256, "cache_type_k": "q8_0", "cache_type_v": "q8_0"},
     )
     monkeypatch.setattr(installer, "detect_hardware", lambda: t4)
     ctx._comfy_process = None
     installer._launch_comfy()
     t4_cmd, t4_env = popen_calls[-1]
-    assert "--lowvram" in t4_cmd
+    assert "--lowvram" not in t4_cmd
+    assert "--enable-dynamic-vram" in t4_cmd
     assert "--cache-none" in t4_cmd
     assert "--fp16-vae" in t4_cmd
-    assert "--reserve-vram" in t4_cmd and "1.5" in t4_cmd
+    assert "--reserve-vram" in t4_cmd and "1.0" in t4_cmd
     assert t4_env is not None and t4_env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
 
-    # L4: --normalvram
+    # L4: DynamicVRAM (no invalid --normalvram)
     l4 = _make_profile(
         "l4",
         23034,
-        "--normalvram",
-        ["--reserve-vram", "1.2", "--cache-lru", "2"],
+        "",
+        ["--enable-dynamic-vram", "--reserve-vram", "1.0", "--cache-lru", "2"],
         {"context": 8192, "threads": 8, "batch": 1024, "ubatch": 512, "cache_type_k": "q8_0", "cache_type_v": "q8_0"},
     )
     monkeypatch.setattr(installer, "detect_hardware", lambda: l4)
     ctx._comfy_process = None
     installer._launch_comfy()
     l4_cmd, _ = popen_calls[-1]
-    assert "--normalvram" in l4_cmd
+    assert "--normalvram" not in l4_cmd
+    assert "--enable-dynamic-vram" in l4_cmd
     assert "--cache-lru" in l4_cmd
 
     # A100: --highvram
@@ -212,6 +214,8 @@ def _load_downloads(monkeypatch, tmp_path: Path):
     ctx._valid_model = downloads._valid_model
     ctx._verification_file = downloads._verification_file
     ctx._write_verification = downloads._write_verification
+    ctx._url_model = downloads._url_model
+    ctx._civitai_model = downloads._civitai_model
     return downloads, ctx, runtime, drive, progress_events
 
 
@@ -672,3 +676,317 @@ def test_downloads_fast_verification_and_single_pass_stage(monkeypatch, tmp_path
     assert ok2 is True
     assert ok_dest.read_bytes() == payload
     assert downloads._model_verified(ok_dest, {**file_spec, "name": "promoted.safetensors"}) is True
+
+
+def test_colab_drive_archive_to_local_ssd_copy_progress_cancel_and_verification(monkeypatch, tmp_path):
+    downloads, ctx, runtime, drive, progress_events = _load_downloads(monkeypatch, tmp_path)
+    local_models = runtime / "ComfyUI" / "models"
+    local_models.mkdir(parents=True, exist_ok=True)
+    ctx.MODELS = local_models
+    drive_models = drive / "models"
+    drive_models.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("WEBUI_COLAB", "1")
+    monkeypatch.setenv("COLAB_DRIVE_MODELS_DIR", str(drive_models))
+
+    payload = b"drive-archive-model-payload-987654"
+    sha = hashlib.sha256(payload).hexdigest()
+    file_spec = {
+        "dir": "checkpoints",
+        "name": "zimage_model.safetensors",
+        "source": "url",
+        "url": "https://example.invalid/should-not-download.safetensors",
+        "size": len(payload),
+        "sha256": sha,
+    }
+    drive_file = drive_models / "checkpoints" / "zimage_model.safetensors"
+    drive_file.parent.mkdir(parents=True, exist_ok=True)
+    drive_file.write_bytes(payload)
+
+    # 1. Unverified on Drive -> single-pass SHA-256 verification while copying to local SSD
+    hash_calls = 0
+    real_sha256 = hashlib.sha256
+
+    def spy_sha256(*args, **kwargs):
+        nonlocal hash_calls
+        hash_calls += 1
+        return real_sha256(*args, **kwargs)
+
+    monkeypatch.setattr(ctx.hashlib, "sha256", spy_sha256)
+    downloads._model(file_spec, threading.Event(), "zimage")
+    local_file = local_models / "checkpoints" / "zimage_model.safetensors"
+    assert local_file.read_bytes() == payload
+    assert downloads._model_verified(local_file, file_spec) is True
+    assert hash_calls == 1
+    assert any(stage == "Google Drive'dan yerel SSD'ye aktarılıyor" for _, stage, _ in progress_events)
+
+    # 2. Verified on Drive -> trusts .verified without extra SHA-256 pass
+    local_file.unlink()
+    downloads._verification_file(local_file).unlink(missing_ok=True)
+    downloads._write_verification(drive_file, file_spec)
+    hash_calls = 0
+    downloads._model(file_spec, threading.Event(), "zimage")
+    assert local_file.read_bytes() == payload
+    assert hash_calls == 0
+
+    # 3. Cancel stops Drive -> SSD copy cleanly and removes .tmp
+    local_file.unlink()
+    downloads._verification_file(local_file).unlink(missing_ok=True)
+    cancel_evt = threading.Event()
+    cancel_evt.set()
+    try:
+        downloads._model(file_spec, cancel_evt, "zimage")
+        raise AssertionError("Expected DownloadCancelled")
+    except ctx.DownloadCancelled:
+        pass
+    assert not local_file.exists()
+    assert not local_file.with_name(local_file.name + ".tmp").exists()
+
+
+def test_colab_remote_download_local_ssd_and_background_drive_sync(monkeypatch, tmp_path):
+    downloads, ctx, runtime, drive, _events = _load_downloads(monkeypatch, tmp_path)
+    local_models = runtime / "ComfyUI" / "models"
+    local_models.mkdir(parents=True, exist_ok=True)
+    ctx.MODELS = local_models
+    drive_models = drive / "models"
+    drive_models.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("WEBUI_COLAB", "1")
+    monkeypatch.setenv("PERSIST_MODELS_ON_DRIVE", "1")
+    monkeypatch.setenv("COLAB_DRIVE_MODELS_DIR", str(drive_models))
+    monkeypatch.setattr(downloads.shutil, "which", lambda _name: None)
+
+    payload = b"remote-downloaded-to-ssd-payload"
+    sha = hashlib.sha256(payload).hexdigest()
+    file_spec = {
+        "dir": "loras",
+        "name": "remote_lora.safetensors",
+        "source": "url",
+        "url": "https://example.invalid/remote_lora.safetensors",
+        "size": len(payload),
+        "sha256": sha,
+    }
+
+    def fake_popen(cmd, stdin=None, stdout=None, stderr=None, cwd=None, start_new_session=True, env=None):
+        class FakeStdin:
+            def __init__(self):
+                self.buf = b""
+
+            def write(self, data):
+                self.buf += data
+
+            def close(self):
+                req = json.loads(self.buf.decode("utf-8"))
+                part = Path(req["part"])
+                part.parent.mkdir(parents=True, exist_ok=True)
+                part.write_bytes(payload)
+
+        class FakeProc:
+            returncode = 0
+
+            def __init__(self):
+                self.stdin = FakeStdin()
+
+            def poll(self):
+                return 0
+
+        return FakeProc()
+
+    monkeypatch.setattr(ctx.subprocess, "Popen", fake_popen)
+
+    downloads._model(file_spec, threading.Event(), "lora")
+
+    local_file = local_models / "loras" / "remote_lora.safetensors"
+    assert local_file.read_bytes() == payload
+    assert downloads._model_verified(local_file, file_spec) is True
+
+    # Wait briefly for background SSD -> Drive archive sync worker
+    drive_file = drive_models / "loras" / "remote_lora.safetensors"
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        st = downloads.drive_sync_status()
+        if drive_file.is_file() and not st["active"]:
+            break
+        time.sleep(0.05)
+
+    assert drive_file.read_bytes() == payload
+    assert downloads._model_verified(drive_file, file_spec) is True
+    assert not drive_file.with_name(drive_file.name + ".tmp").exists()
+
+
+def test_colab_startup_auto_stage_priority_and_ssd_headroom_guard(monkeypatch, tmp_path):
+    installer, ctx = _load_installer(monkeypatch, tmp_path)
+    drive_models = tmp_path / "drive" / "models"
+    local_models = ctx.COMFY / "models"
+    local_models.mkdir(parents=True, exist_ok=True)
+
+    ctx.MODELS = local_models
+    ctx._ready = True
+    ctx._lock = threading.Lock()
+    ctx._queue = []
+    ctx._active = None
+    ctx._state = {}
+    ctx._thread = None
+    ctx.threading = threading
+    ctx._installation_ready = lambda _g: False
+    ctx._group_files_verified = lambda _g: False
+    ctx._model_present = lambda p: p.is_file() and p.stat().st_size > 0
+    ctx._model_verified = lambda p, _f: p.is_file()
+    ctx.CATALOG = {
+        "extra_group": {
+            "enabled": True,
+            "engine": "comfy",
+            "label": "Extra",
+            "files": [{"dir": "checkpoints", "name": "extra.safetensors", "size": 2 * 1024**3}],
+        },
+        "flux": {
+            "enabled": True,
+            "engine": "comfy",
+            "label": "Flux",
+            "files": [{"dir": "diffusion_models", "name": "flux.safetensors", "size": 25 * 1024**3}],
+        },
+        "llm_4b": {
+            "enabled": True,
+            "engine": "llama",
+            "label": "LLM 4B",
+            "files": [{"dir": "llm", "name": "llm4b.gguf", "size": 3 * 1024**3}],
+        },
+        "zimage": {
+            "enabled": True,
+            "engine": "comfy",
+            "label": "Z-Image",
+            "files": [{"dir": "diffusion_models", "name": "zimage.safetensors", "size": 4 * 1024**3}],
+        },
+    }
+    ctx._bagimlilik_sirasi = lambda g: [g]
+    ctx._run = lambda: None
+
+    # Create Drive-cached files for all 4 groups
+    for g, item in ctx.CATALOG.items():
+        f = item["files"][0]
+        p = drive_models / f["dir"] / f["name"]
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x")
+        # Override expected size to 0 in test catalog? No, stat().st_size is 1, so set size=0 for test match
+        f["size"] = 0
+
+    # Set logical sizes via a custom disk_usage with 20 GiB free and a 10 GiB reserve.
+    # Make flux require 12 GiB (would leave 8 GiB < 10 GiB reserve -> skipped!),
+    # while zimage (4 GiB) + llm_4b (3 GiB) + extra_group (2 GiB) = 9 GiB (leaves 11 GiB >= 10 GiB)!
+    monkeypatch.setattr(
+        ctx.shutil,
+        "disk_usage",
+        lambda _p: shutil._ntuple_diskusage(100 * 1024**3, 80 * 1024**3, 20 * 1024**3),
+    )
+
+    real_stat = Path.stat
+
+    def fake_stat(self, *args, **kwargs):
+        st = real_stat(self, *args, **kwargs)
+        if self.name == "flux.safetensors":
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 12 * 1024**3, st.st_atime, st.st_mtime, st.st_ctime))
+        if self.name == "zimage.safetensors":
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 4 * 1024**3, st.st_atime, st.st_mtime, st.st_ctime))
+        if self.name == "llm4b.gguf":
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 3 * 1024**3, st.st_atime, st.st_mtime, st.st_ctime))
+        if self.name == "extra.safetensors":
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 2 * 1024**3, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setenv("WEBUI_COLAB", "1")
+    monkeypatch.setenv("COLAB_AUTO_STAGE_DRIVE_MODELS", "1")
+    monkeypatch.setenv("COLAB_DRIVE_MODELS_DIR", str(drive_models))
+
+    staged = installer.auto_stage_drive_models()
+    assert staged == ["zimage", "llm_4b", "extra_group"]
+    assert ctx._queue == ["zimage", "llm_4b", "extra_group"]
+
+
+def test_colab_status_tiers_and_non_colab_regression(monkeypatch, tmp_path):
+    runtime = tmp_path / "runtime"
+    local_models = runtime / "ComfyUI" / "models"
+    drive_models = tmp_path / "drive" / "models"
+    local_models.mkdir(parents=True, exist_ok=True)
+    drive_models.mkdir(parents=True, exist_ok=True)
+
+    # Local SSD file for zimage
+    (local_models / "diffusion_models").mkdir(parents=True, exist_ok=True)
+    (local_models / "diffusion_models" / "z.safetensors").write_bytes(b"local-z")
+
+    # Drive-only file for flux (1 GiB logical size -> ~14s)
+    (drive_models / "diffusion_models").mkdir(parents=True, exist_ok=True)
+    (drive_models / "diffusion_models" / "f.safetensors").write_bytes(b"drive-f")
+
+    ctx = SimpleNamespace(
+        Path=Path,
+        os=os,
+        shutil=shutil,
+        ROOT=runtime,
+        COMFY=runtime / "ComfyUI",
+        MODELS=local_models,
+        CATALOG={
+            "zimage": {
+                "enabled": True,
+                "engine": "comfy",
+                "label": "Z-Image",
+                "files": [{"dir": "diffusion_models", "name": "z.safetensors"}],
+            },
+            "flux": {
+                "enabled": True,
+                "engine": "comfy",
+                "label": "Flux",
+                "files": [{"dir": "diffusion_models", "name": "f.safetensors"}],
+            },
+            "krea2": {
+                "enabled": True,
+                "engine": "comfy",
+                "label": "Krea 2",
+                "files": [{"dir": "diffusion_models", "name": "k.safetensors"}],
+            },
+        },
+        _lock=threading.Lock(),
+        _state={},
+        _active=None,
+        _queue=[],
+        _active_progress={},
+        _ready=True,
+        _comfy_process=None,
+        _group_files_complete=lambda g: g == "zimage",
+        _group_files_verified=lambda g: g == "zimage",
+        _model_verified=lambda p, _f: p.is_file(),
+        _runtime_available=lambda _g: False,
+        storage_status=lambda: {"storage_mode": "drive_manual", "platform": "colab"},
+        drive_sync_status=lambda: {"active": True, "queued": ["a.safetensors"], "current_name": "z.safetensors", "copied": 512, "total": 1024, "rate_mb_s": 50.0, "error": None},
+    )
+    monkeypatch.setitem(sys.modules, "pod_setup", ctx)
+    sys.modules.pop("pod_setup_modules.storage", None)
+    storage = importlib.import_module("pod_setup_modules.storage")
+
+    monkeypatch.setenv("WEBUI_COLAB", "1")
+    monkeypatch.setenv("COLAB_DRIVE_MODELS_DIR", str(drive_models))
+
+    st = storage.status()
+    by_id = {g["id"]: g for g in st["gruplar"]}
+    assert by_id["zimage"]["local_ready"] is True
+    assert by_id["zimage"]["storage_tier"] == "local_ssd"
+    assert by_id["zimage"]["estimated_stage_sec"] == 0
+
+    assert by_id["flux"]["local_ready"] is False
+    assert by_id["flux"]["drive_cached"] is True
+    assert by_id["flux"]["storage_tier"] == "drive_archive"
+    assert by_id["flux"]["estimated_stage_sec"] >= 1
+
+    assert by_id["krea2"]["local_ready"] is False
+    assert by_id["krea2"]["drive_cached"] is False
+    assert by_id["krea2"]["storage_tier"] == "remote"
+    assert st["drive_sync"]["active"] is True
+    assert st["drive_sync"]["current_name"] == "z.safetensors"
+
+    # Non-Colab regression check: WEBUI_COLAB unset
+    monkeypatch.delenv("WEBUI_COLAB", raising=False)
+    st_non_colab = storage.status()
+    by_id_nc = {g["id"]: g for g in st_non_colab["gruplar"]}
+    assert by_id_nc["flux"]["drive_cached"] is False
+    assert by_id_nc["flux"]["storage_tier"] == "remote"
+    assert by_id_nc["flux"]["estimated_stage_sec"] == 0
