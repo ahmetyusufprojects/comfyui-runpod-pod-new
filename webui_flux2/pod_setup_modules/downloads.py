@@ -18,6 +18,19 @@ try:
 except ImportError:
     from ..runtime_env import is_colab_mode
 
+try:
+    from pod_setup_modules.http_priority import (
+        is_http_busy,
+        mark_http_activity,
+        wait_for_http_idle,
+    )
+except ImportError:
+    from .http_priority import (
+        is_http_busy,
+        mark_http_activity,
+        wait_for_http_idle,
+    )
+
 _RETRY_BACKOFF_SECONDS = (5, 15, 30)
 _GIB = 1024 * 1024 * 1024
 _REAL_TIME_SLEEP = time.sleep
@@ -264,6 +277,12 @@ def _copy_to_drive(source: Path, dest: Path, file: dict, lock, state: dict, canc
                         raise _DriveSyncCancelled()
                     last_report = time.monotonic()
                     previous_copied = copied
+                if is_http_busy():
+                    dst_stream.flush()
+                    if wait_for_http_idle(stop_event=cancel_event):
+                        raise _DriveSyncCancelled()
+                    last_report = time.monotonic()
+                    previous_copied = copied
                 chunk = src_stream.read(_VERIFY_CHUNK_SIZE)
                 if not chunk:
                     break
@@ -349,6 +368,9 @@ def _drive_aria2_download(
             raise _DriveSyncCancelled()
         if _downloads_busy():
             if _wait_for_downloads_or_cancel(lock, state, cancel_event):
+                raise _DriveSyncCancelled()
+        if is_http_busy():
+            if wait_for_http_idle(stop_event=cancel_event):
                 raise _DriveSyncCancelled()
         previous_time = time.monotonic()
         previous_size = tmp_dest.stat().st_size if tmp_dest.exists() else 0
@@ -437,6 +459,9 @@ except Exception:
                 raise _DriveSyncCancelled()
             if _downloads_busy():
                 if _wait_for_downloads_or_cancel(lock, state, cancel_event):
+                    raise _DriveSyncCancelled()
+            if is_http_busy():
+                if wait_for_http_idle(stop_event=cancel_event):
                     raise _DriveSyncCancelled()
             previous_time = time.monotonic()
             previous_size = tmp_dest.stat().st_size if tmp_dest.exists() else 0
@@ -537,6 +562,19 @@ def _drive_sync_worker() -> None:
                 state["queued"] = queued_rest
                 state["rate_mb_s"] = None
             if _wait_for_downloads_or_cancel(lock, state, cancel_event):
+                with lock:
+                    queue.clear()
+                    _reset_sync_state(state)
+                    _clear_sync_thread()
+                return
+
+        if is_http_busy():
+            with lock:
+                state["active"] = True
+                state["current_name"] = next_name
+                state["queued"] = queued_rest
+                state["rate_mb_s"] = None
+            if wait_for_http_idle(stop_event=cancel_event):
                 with lock:
                     queue.clear()
                     _reset_sync_state(state)
@@ -738,6 +776,13 @@ def _stage_from_drive(drive_source: Path, target: Path, file: dict, cancel, grou
                     raise _ctx.DownloadCancelled(
                         "Model aktarımı iptal edildi; kaldığı yer korunup devam ettirilebilir."
                     )
+                if is_http_busy():
+                    if wait_for_http_idle(stop_event=cancel):
+                        raise _ctx.DownloadCancelled(
+                            "Model aktarımı iptal edildi; kaldığı yer korunup devam ettirilebilir."
+                        )
+                    last_report = _ctx.time.monotonic()
+                    previous_copied = copied
                 chunk = src_stream.read(_VERIFY_CHUNK_SIZE)
                 if not chunk:
                     break

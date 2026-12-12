@@ -150,10 +150,34 @@ def auto_stage_drive_models(*, reserve_bytes: int = _COLAB_SSD_RESERVE_BYTES) ->
                     total += sz
         return total
 
-    ordered_groups = [g for g in _COLAB_PRELOAD_PRIORITY if g in _ctx.CATALOG]
-    for g in _ctx.CATALOG:
-        if g not in ordered_groups:
-            ordered_groups.append(g)
+    ordered_groups: list[str] | None = None
+    settings_read = getattr(_ctx, "_system_settings_read", None)
+    settings_path = getattr(_ctx, "_system_settings_path", None)
+    if callable(settings_read) and settings_path is not None:
+        try:
+            settings = settings_read() or {}
+        except Exception:
+            settings = {}
+        if isinstance(settings, dict) and settings:
+            if settings.get("auto_download") is False:
+                return []
+            user_order = settings.get("default_download_order")
+            if isinstance(user_order, list):
+                ordered_groups = []
+                for g in user_order:
+                    if isinstance(g, str) and g in _ctx.CATALOG and g not in ordered_groups:
+                        ordered_groups.append(g)
+                for entry in settings.get("loras") or []:
+                    if isinstance(entry, dict) and entry.get("auto_download"):
+                        lg = entry.get("group")
+                        if isinstance(lg, str) and lg in _ctx.CATALOG and lg not in ordered_groups:
+                            ordered_groups.append(lg)
+
+    if ordered_groups is None:
+        ordered_groups = [g for g in _COLAB_PRELOAD_PRIORITY if g in _ctx.CATALOG]
+        for g in _ctx.CATALOG:
+            if g not in ordered_groups:
+                ordered_groups.append(g)
 
     ssd_free = _probe_ssd_free_bytes(_ctx.MODELS)
     staged: list[str] = []

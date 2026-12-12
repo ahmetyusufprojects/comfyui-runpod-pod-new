@@ -53,16 +53,47 @@ LLAMA_SERVER = os.environ.get("LLAMA_SERVER_PATH", os.path.join(
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _linux_process = None
 _active_request_cancel = None
+_active_request_closers = []
 _active_request_cancel_lock = threading.Lock()
+
+
+def _register_cancel_closer(cancel, close_fn):
+    if close_fn is None:
+        return
+    with _active_request_cancel_lock:
+        already_cancelled = cancel is not None and cancel.is_set()
+        if not already_cancelled:
+            _active_request_closers.append((cancel, close_fn))
+    if already_cancelled:
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def _unregister_cancel_closer(close_fn):
+    if close_fn is None:
+        return
+    with _active_request_cancel_lock:
+        _active_request_closers[:] = [
+            item for item in _active_request_closers if item[1] is not close_fn
+        ]
 
 
 def iptal_istegi():
     """Ask the active generation to stop without unloading its model."""
     with _active_request_cancel_lock:
         event = _active_request_cancel
+        closers = list(_active_request_closers)
     if event is None:
         return False
     event.set()
+    for item_cancel, close_fn in closers:
+        if item_cancel is None or item_cancel is event:
+            try:
+                close_fn()
+            except Exception:
+                pass
     return True
 
 
@@ -743,27 +774,66 @@ def _hazir_bekle(pid, baslama, iptal=None):
         _iptal_kontrolu(iptal)
         if not _surec_yasiyor(pid):
             return None
-        durum = _saglik()
+        durum = _saglik(saniye=2)
+        _iptal_kontrolu(iptal)
         if durum == "ok":
             return int((time.monotonic() - baslama) * 1000)
         if durum == "hata":
             return None
-        time.sleep(0.25)
+        if iptal is not None:
+            if iptal.wait(0.25):
+                raise LLMHatasi("İş durduruldu", "iptal")
+        else:
+            time.sleep(0.25)
     return None
 
 
-def _gpu_backend_dogrula():
+def _gpu_backend_dogrula(iptal=None):
     """RunPod must see a CUDA device; never quietly fall back to CPU."""
     if os.name == "nt":
         return
+    _iptal_kontrolu(iptal)
+    if not os.path.isfile(LLAMA_SERVER):
+        raise LLMHatasi(
+            f"llama-server ikili dosyası bulunamadı ({LLAMA_SERVER}); kurulum kontrol edilmeli.",
+            "surec",
+        )
+    proc = None
     try:
-        output = subprocess.check_output([LLAMA_SERVER, "--list-devices"],
-                                         stderr=subprocess.STDOUT, text=True,
-                                         timeout=30)
+        proc = subprocess.Popen(
+            [LLAMA_SERVER, "--list-devices"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            shell=False,
+        )
+        deadline = time.monotonic() + 30
+        while proc.poll() is None:
+            if iptal is not None and iptal.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise LLMHatasi("İş durduruldu", "iptal")
+            if time.monotonic() >= deadline:
+                proc.kill()
+                raise subprocess.TimeoutExpired(proc.args, 30)
+            if iptal is not None:
+                if iptal.wait(0.1):
+                    continue
+            else:
+                time.sleep(0.1)
+        output, _ = proc.communicate()
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, proc.args, output=output)
+    except LLMHatasi:
+        raise
     except (OSError, subprocess.SubprocessError):
         raise LLMHatasi("llama-server GPU aygıtlarını listeleyemedi; CUDA kurulumu kontrol edilmeli.",
                         "surec") from None
-    if not re.search(r"(?m)^\s*" + re.escape(GPU_DEVICE) + r":", output):
+    if not re.search(r"(?m)^\s*" + re.escape(GPU_DEVICE) + r":", output or ""):
         raise LLMHatasi("llama-server " + GPU_DEVICE +
                         " GPU'sunu göremedi; CPU ile yavaş çalışması engellendi.", "surec")
 
@@ -809,8 +879,11 @@ def baslat(*, gpu_hazirla=None, iptal=None):
     global _calisan_signature
     baslama = time.monotonic()
     _llm_dbg("baslat_basla")
-    _gpu_backend_dogrula()
-    saglik = _saglik()
+    _iptal_kontrolu(iptal)
+    _gpu_backend_dogrula(iptal=iptal)
+    _iptal_kontrolu(iptal)
+    saglik = _saglik(saniye=2)
+    _iptal_kontrolu(iptal)
     pid = _pid_oku()
 
     stored_profile = _pid_profile_oku()
@@ -860,10 +933,16 @@ def baslat(*, gpu_hazirla=None, iptal=None):
             _calisan_profile = _ACTIVE_PROFILE
             _calisan_signature = _runtime_signature()
             _pid_yaz(sahibi, _calisan_ctx)
-            kalan = _hazir_bekle(sahibi, baslama, iptal)
+            try:
+                kalan = _hazir_bekle(sahibi, baslama, iptal)
+            except LLMHatasi as exc:
+                if exc.kod == "iptal":
+                    durdur()
+                raise
             if kalan is not None:
                 _llm_dbg(f"baslat_bekle_bitis ms={int((time.monotonic()-baslama)*1000)}")
                 return kalan
+            durdur()
             raise LLMHatasi("llama-server %d saniyede hazır olmadı"
                             % YUKLEME_BEKLEME, "surec")
         durdur()
@@ -920,9 +999,11 @@ def baslat(*, gpu_hazirla=None, iptal=None):
         # This GGUF contains its own MTP head; it does not need a draft sidecar.
         komut += ["--spec-type", "draft-mtp", "--spec-draft-n-max",
                   str(MTP_DRAFT_TOKENS)]
-    _dosyalari_isit()
+    _dosyalari_isit(iptal=iptal)
+    _iptal_kontrolu(iptal)
     if gpu_hazirla is not None:
         gpu_hazirla()
+    _iptal_kontrolu(iptal)
     try:
         log = open(LOG_PATH, "a", encoding="utf-8", errors="replace")
     except OSError as e:
@@ -940,19 +1021,26 @@ def baslat(*, gpu_hazirla=None, iptal=None):
     _calisan_profile = _ACTIVE_PROFILE
     _calisan_signature = _runtime_signature()
 
-    sure = _hazir_bekle(surec.pid, baslama, iptal)
+    try:
+        sure = _hazir_bekle(surec.pid, baslama, iptal)
+    except LLMHatasi as exc:
+        if exc.kod == "iptal":
+            durdur()
+        raise
     if iptal is not None and iptal.is_set():
         durdur()
         raise LLMHatasi("İş durduruldu", "iptal")
     if sure is None:
-        if _ACTIVE_MTP_PATH or _ACTIVE_MTP_EMBEDDED:
+        exited = surec.poll() is not None
+        if exited and (_ACTIVE_MTP_PATH or _ACTIVE_MTP_EMBEDDED):
             _llm_dbg("MTP ile model başlayamadı; MTP olmadan tekrar deneniyor")
             _ACTIVE_MTP_PATH = None
             _ACTIVE_MTP_EMBEDDED = False
             durdur()
-            return baslat(gpu_hazirla=gpu_hazirla)
-        if surec.poll() is not None:
+            return baslat(gpu_hazirla=gpu_hazirla, iptal=iptal)
+        if exited:
             satirlar = _log_sonu(50)
+            durdur()
             raise LLMHatasi("llama-server başlamadı:\n" + "\n".join(satirlar),
                             "surec")
         durdur()
@@ -964,7 +1052,7 @@ def baslat(*, gpu_hazirla=None, iptal=None):
 _ISITMA_OKUMA = 8 * 1024 * 1024  # 8 MB blok: NVMe hizinda sayfa onbelligini doldurur
 
 
-def _dosyalari_isit():
+def _dosyalari_isit(iptal=None):
     """Model dosyalarini sirali okuyarak Windows sayfa onbelligine koyar.
 
     llama.gguf'lar mmap ile yuklenir; soguk disk'te tensor faulleri 350-600
@@ -972,6 +1060,9 @@ def _dosyalari_isit():
     her imge isinde ~10 GB model okur ve llama'nin 5.8 GB'ini onbellekten
     atar; o yuzden "yakin zamanda kapandi" varmi guvenli degildir, her
     baslatmadan once her zaman isitilir (~2-3 sn)."""
+    _iptal_kontrolu(iptal)
+    if os.name != "nt" or RUNPOD_MODE or is_colab_mode():
+        return 0
     baslama = time.monotonic()
     for yol in (MODEL_PATH, _aktif_mmproj()[0]):
         try:
@@ -979,7 +1070,7 @@ def _dosyalari_isit():
                 blok = bytearray(_ISITMA_OKUMA)
                 mv = memoryview(blok)
                 while f.readinto(mv):
-                    pass
+                    _iptal_kontrolu(iptal)
         except OSError:
             pass
     ms = int((time.monotonic() - baslama) * 1000)
@@ -1131,17 +1222,23 @@ def canli_olcum():
 
 def hazirla(*, gpu_hazirla=None):
     """Modeli onceden yukle. Donus: durum sozlugu."""
-    global _son_yukleme_ms
+    global _son_yukleme_ms, _active_request_cancel
     if not _kilit.acquire(blocking=False):
         raise LLMHatasi("bir üretim zaten sürüyor", "mesgul")
+    cancel = threading.Event()
+    with _active_request_cancel_lock:
+        _active_request_cancel = cancel
     try:
-        sure = baslat(gpu_hazirla=gpu_hazirla)
+        sure = baslat(gpu_hazirla=gpu_hazirla, iptal=cancel)
         if sure:
             _son_yukleme_ms = sure
         _son_kullanim_guncelle()
         return {"canli": _saglik() == "ok", "yukleme_ms": sure,
                 "ctx": etkin_baglam(), "ngl": GPU_KATMAN}
     finally:
+        with _active_request_cancel_lock:
+            if _active_request_cancel is cancel:
+                _active_request_cancel = None
         _kilit.release()
 
 

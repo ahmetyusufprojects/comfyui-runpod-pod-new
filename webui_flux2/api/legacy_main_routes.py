@@ -75,7 +75,8 @@ def handle_main_get(self, runtime):
         try:
             info['uretim_suruyor'] = runtime._aktif.get('prompt_id') is not None
             info['kuyruk_bekleyen'] = len(runtime._kuyruk)
-            info['vram_bos_mb'] = runtime._vram_bos_mb()
+            vram_fn = getattr(runtime, '_vram_bos_mb_cached', runtime._vram_bos_mb)
+            info['vram_bos_mb'] = vram_fn()
         except Exception:
             pass
         self._send(200, runtime.json.dumps(info))

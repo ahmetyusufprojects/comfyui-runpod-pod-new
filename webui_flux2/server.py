@@ -1672,16 +1672,25 @@ LLM_KAPATMA_BEKLE_SN = 30  # llama durmazsa goruntu isi bu kadar bekler
 _bellek_bosaltma_aktif = False
 
 
+_VRAM_CACHE_LOCK = threading.Lock()
+_VRAM_CACHE_TTL_SEC = 5.0
+_VRAM_CACHE = (0.0, None)
+
+
 def _vram_bos_mb():
     """GPU bos MB. Once nvidia-smi (ComfyUI'den bagimsiz), olmazsa
     ComfyUI /system_stats. Ikisi de yoksa None."""
+    global _VRAM_CACHE
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=memory.free",
              "--format=csv,noheader,nounits"],
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             timeout=3).decode("utf-8", "replace")
-        return max(0, int(out.strip().splitlines()[0].split()[0]))
+        val = max(0, int(out.strip().splitlines()[0].split()[0]))
+        with _VRAM_CACHE_LOCK:
+            _VRAM_CACHE = (time.monotonic() + _VRAM_CACHE_TTL_SEC, val)
+        return val
     except Exception:
         pass
     try:
@@ -1689,9 +1698,22 @@ def _vram_bos_mb():
         cihazlar = bilgi.get("devices") or []
         if not cihazlar:
             return None
-        return max(0, int((cihazlar[0].get("vram_free") or 0) / (1024 * 1024)))
+        val = max(0, int((cihazlar[0].get("vram_free") or 0) / (1024 * 1024)))
+        with _VRAM_CACHE_LOCK:
+            _VRAM_CACHE = (time.monotonic() + _VRAM_CACHE_TTL_SEC, val)
+        return val
     except Exception:
         return None
+
+
+def _vram_bos_mb_cached():
+    """Return a short-lived cached free-VRAM reading for status polling."""
+    now = time.monotonic()
+    with _VRAM_CACHE_LOCK:
+        expires_at, cached = _VRAM_CACHE
+        if expires_at > now:
+            return cached
+    return _vram_bos_mb()
 
 
 def _llm_gerekli_vram_mb():
@@ -2183,9 +2205,12 @@ def _record_drive_sync():
 
 
 def _colab_drive_sync_loop(interval_sec):
+    from pod_setup_modules.http_priority import wait_for_http_idle
     while not _kapatma_istegi.wait(interval_sec):
         try:
             if getattr(pod_setup, "_flex", None) is not None:
+                if wait_for_http_idle(stop_event=_kapatma_istegi):
+                    return
                 pod_setup.checkpoint()
                 _record_drive_sync()
         except Exception:

@@ -17,6 +17,11 @@ import tempfile
 from pathlib import Path
 from typing import Iterable
 
+try:
+    from pod_setup_modules.http_priority import wait_for_http_idle
+except ImportError:
+    from .http_priority import wait_for_http_idle
+
 ENV_SYSTEM_CACHE_DIR = "COLAB_SYSTEM_CACHE_DIR"
 
 WEBUI_VENV_LAYER = "webui-venv"
@@ -150,6 +155,7 @@ def _create_tar_archive(
             cmd.append(f"--exclude={pattern}")
         cmd.extend(members)
     try:
+        wait_for_http_idle()
         subprocess.run(
             _low_priority_cmd(cmd),
             check=True,

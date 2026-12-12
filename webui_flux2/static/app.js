@@ -3788,13 +3788,14 @@ function llmIsAnahtar(tur){ return 'llm_is_' + tur + '_' + (BEN ? BEN.kullanici 
 function llmIsTakipEt(is_id, tur, sakla=true){
   if(!is_id || llmIsTakipleri[is_id]) return;
   if(sakla){ try{ localStorage.setItem(llmIsAnahtar(tur), is_id); }catch(e){} }
-  const takip = {busy: false, timer: null, sayac: 0};
+  const takip = {busy: false, timer: null, sayac: 0, controller: null};
   llmIsTakipleri[is_id] = takip;
   const yokla = async () => {
     if(takip.busy) return;
     takip.busy = true;
     try{
-      const r = await fetch('/api/is/' + encodeURIComponent(is_id));
+      takip.controller = new AbortController();
+      const r = await fetch('/api/is/' + encodeURIComponent(is_id), {signal: takip.controller.signal});
       if(llmIsTakipleri[is_id] !== takip) return;
       if(r.status === 404){ throw new Error('İş kaydı bulunamadı'); }
       if(!r.ok) return;
@@ -3865,6 +3866,7 @@ function llmIsTakipEt(is_id, tur, sakla=true){
       }
     }catch(e){
       if(llmIsTakipleri[is_id] !== takip) return;
+      if(e && e.name === 'AbortError') return;
       clearInterval(takip.timer);
       delete llmIsTakipleri[is_id];
       try{ if(localStorage.getItem(llmIsAnahtar(tur)) === is_id) localStorage.removeItem(llmIsAnahtar(tur)); }catch(ignore){}
@@ -4328,7 +4330,7 @@ document.querySelectorAll('.sohbet-hizli').forEach(b => b.onclick = () => {
   $('sohbetGirdi').value = b.getAttribute('data-hizli') || b.textContent;
   $('sohbetGirdi').focus();
 });
-let sohbetDeneme = null, sohbetIptal = false, sohbetHataEl = null, sohbetEkOkuma = 0;
+let sohbetDeneme = null, sohbetIptal = false, sohbetHataEl = null, sohbetEkOkuma = 0, sohbetIstekDenetleyici = null;
 function sohbetCalisma(aktif){
   sohbetSuruyor = aktif;
   const b = $('sohbetGonder');
@@ -4338,7 +4340,7 @@ function sohbetCalisma(aktif){
   b.disabled = !aktif && sohbetEkOkuma > 0;
   $('sohbetAna').classList.toggle('uretiyor', aktif);
   $('sohbetYeniSohbet').disabled = aktif;
-  if(!aktif){ sohbetIptal = false; sohbetDeneme = null; }
+  if(!aktif){ sohbetIptal = false; sohbetDeneme = null; sohbetIstekDenetleyici = null; }
 }
 function sohbetMesajlariniHazirla(gecmis){
   return gecmis.slice(-40).map(m => ({role: m.role, content: m.resimler?.length ? [
@@ -4354,19 +4356,55 @@ function sohbetGonderMetin(metin){
   sohbetFotoTemizle();
   sohbetBaslat(sohbetGecmis);
 }
+function sohbetTakibiTemizle(id){
+  if(!id) return;
+  const takip = llmIsTakipleri[id];
+  if(takip){
+    clearInterval(takip.timer);
+    try{ takip.controller?.abort(); }catch(e){}
+    delete llmIsTakipleri[id];
+  }
+  try{
+    if(localStorage.getItem(llmIsAnahtar('llm_chat')) === id){
+      localStorage.removeItem(llmIsAnahtar('llm_chat'));
+    }
+  }catch(e){}
+}
 async function sohbetDurdur(){
   if(!sohbetSuruyor || sohbetIptal) return;
   sohbetIptal = true;
+  const aktifId = sohbetAktifIs;
+  if(sohbetIstekDenetleyici){
+    try{ sohbetIstekDenetleyici.abort(); }catch(e){}
+  }
   sohbetDurumSatiri('Durduruluyor…');
-  if(sohbetAktifIs) await sohbetIptalGonder(sohbetAktifIs);
+  if(!aktifId){
+    sohbetBitir({durum: 'durduruldu'});
+    return;
+  }
+  const ok = await sohbetIptalGonder(aktifId);
+  if(ok && sohbetAktifIs === aktifId){
+    sohbetTakibiTemizle(aktifId);
+    sohbetBitir({durum: 'durduruldu'});
+  }
 }
 async function sohbetIptalGonder(id){
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
   try{
     const r = await fetch('/api/is/iptal', {method: 'POST',
+      signal: controller.signal,
       headers: {'Content-Type': 'application/json'}, body: JSON.stringify({is_id: id})});
-    if(!r.ok) throw new Error();
+    if(r.ok || r.status === 404) return true;
+    throw new Error();
   }catch(e){
-    if(sohbetAktifIs === id){ sohbetIptal = false; bilgi('Durdurma isteği gönderilemedi'); }
+    if(sohbetAktifIs === id){
+      sohbetIptal = false;
+      bilgi('Durdurma isteği gönderilemedi');
+    }
+    return false;
+  }finally{
+    clearTimeout(timer);
   }
 }
 function sohbetBitir(j){
@@ -4433,21 +4471,35 @@ async function sohbetBaslat(gecmis, ekstra, id = sohbetId, kes = null){
   sohbetAktifEl.classList.add('yaziliyor');
   sohbetDurumSatiri('Yanıt hazırlanıyor');
   sohbetDusunmeGuncelle(null);
+  const controller = new AbortController();
+  sohbetIstekDenetleyici = controller;
   try{
     const r = await fetch('/api/sohbet', {method: 'POST',
+      signal: controller.signal,
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({mesajlar: sohbetMesajlariniHazirla(gecmis), yaraticilik: 0.7,
         llm_model: RUNPOD_WEBUI && $('sohbetLlmModel') ? $('sohbetLlmModel').value : undefined,
         sohbet_id: id, ...ekstra})});
     const j = await r.json();
+    if(sohbetIstekDenetleyici === controller) sohbetIstekDenetleyici = null;
     if(nesil !== oturumNesli) return;
     if(!r.ok || !j.is_id) throw new Error(j.hata || ('HTTP ' + r.status));
     sohbetAktifIs = j.is_id;
-    if(sohbetIptal) void sohbetIptalGonder(j.is_id);
-    else sohbetDurumSatiri(j.sira ? 'Kuyrukta bekliyor · sıra ' + j.sira : 'Yanıt bekleniyor');
+    if(sohbetIptal){
+      await sohbetIptalGonder(j.is_id);
+      if(nesil === oturumNesli && sohbetAktifIs === j.is_id){
+        sohbetBitir({durum: 'durduruldu'});
+      }
+      return;
+    }
+    sohbetDurumSatiri(j.sira ? 'Kuyrukta bekliyor · sıra ' + j.sira : 'Yanıt bekleniyor');
     llmIsTakipEt(j.is_id, 'llm_chat');
   }catch(e){
-    if(nesil === oturumNesli) sohbetBitir({durum: 'hata', hata: e.message});
+    if(sohbetIstekDenetleyici === controller) sohbetIstekDenetleyici = null;
+    if(nesil === oturumNesli && sohbetSuruyor){
+      if(e && e.name === 'AbortError'){ sohbetBitir({durum: 'durduruldu'}); }
+      else{ sohbetBitir({durum: 'hata', hata: e.message}); }
+    }
   }
 }
 /* Mevcut sohbetin son konusulan konusunu uzun bir fotoğraf üretim promptuna cevirir. */

@@ -1487,3 +1487,155 @@ def test_storage_status_caches_drive_archive_stats_and_invalidates(monkeypatch, 
     st5 = storage.status()
     assert st5["gruplar"][0]["drive_cached"] is False
     assert stat_calls[0] == 2
+
+
+def test_colab_auto_stage_respects_user_settings_and_never_forces_zimage(monkeypatch, tmp_path):
+    installer, ctx = _load_installer(monkeypatch, tmp_path)
+    drive_models = tmp_path / "drive" / "models"
+    local_models = ctx.COMFY / "models"
+    local_models.mkdir(parents=True, exist_ok=True)
+
+    ctx.MODELS = local_models
+    ctx._ready = True
+    ctx._lock = threading.Lock()
+    ctx._queue = []
+    ctx._active = None
+    ctx._state = {}
+    ctx._thread = None
+    ctx.threading = threading
+    ctx._installation_ready = lambda _g: False
+    ctx._group_files_verified = lambda _g: False
+    ctx._model_present = lambda p: p.is_file() and p.stat().st_size > 0
+    ctx._model_verified = lambda p, _f: p.is_file()
+    ctx.CATALOG = {
+        "zimage": {
+            "enabled": True,
+            "engine": "comfy",
+            "label": "Moody Pro Mix v13.2 FP8 · Z-Image",
+            "files": [{"dir": "diffusion_models", "name": "moody-pro.safetensors", "size": 0}],
+        },
+        "flux": {
+            "enabled": True,
+            "engine": "comfy",
+            "label": "Flux 2 Klein",
+            "files": [{"dir": "diffusion_models", "name": "flux.safetensors", "size": 0}],
+        },
+        "llm_4b": {
+            "enabled": True,
+            "engine": "llama",
+            "label": "LLM 4B",
+            "files": [{"dir": "llm", "name": "llm4b.gguf", "size": 0}],
+        },
+    }
+    ctx._bagimlilik_sirasi = lambda g: [g]
+    ctx._run = lambda: None
+    ctx._system_settings_path = tmp_path / "system-settings.json"
+
+    for item in ctx.CATALOG.values():
+        f = item["files"][0]
+        p = drive_models / f["dir"] / f["name"]
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"cached")
+
+    monkeypatch.setattr(
+        ctx.shutil,
+        "disk_usage",
+        lambda _p: shutil._ntuple_diskusage(100 * 1024**3, 50 * 1024**3, 50 * 1024**3),
+    )
+    monkeypatch.setenv("WEBUI_COLAB", "1")
+    monkeypatch.setenv("COLAB_AUTO_STAGE_DRIVE_MODELS", "1")
+    monkeypatch.setenv("COLAB_DRIVE_MODELS_DIR", str(drive_models))
+
+    # 1) auto_download=False must disable startup staging completely (even if zimage is cached)
+    ctx._system_settings_read = lambda: {
+        "schema": 1,
+        "auto_download": False,
+        "default_download_order": ["zimage", "flux"],
+        "loras": [],
+    }
+    assert installer.auto_stage_drive_models() == []
+    assert ctx._queue == []
+
+    # 2) User selected only ["flux", "llm_4b"] -> zimage (Moody Pro Mix) must NOT be enqueued
+    ctx._system_settings_read = lambda: {
+        "schema": 1,
+        "auto_download": True,
+        "default_download_order": ["flux", "llm_4b"],
+        "loras": [],
+    }
+    assert installer.auto_stage_drive_models() == ["flux", "llm_4b"]
+    assert ctx._queue == ["flux", "llm_4b"]
+
+    # 3) User put "flux" before "zimage" -> user order must be preserved
+    ctx._queue.clear()
+    ctx._state.clear()
+    ctx._system_settings_read = lambda: {
+        "schema": 1,
+        "auto_download": True,
+        "default_download_order": ["flux", "zimage"],
+        "loras": [],
+    }
+    assert installer.auto_stage_drive_models() == ["flux", "zimage"]
+    assert ctx._queue == ["flux", "zimage"]
+
+
+def test_http_priority_pauses_drive_sync_and_resumes_when_idle(monkeypatch, tmp_path):
+    from pod_setup_modules import http_priority
+
+    http_priority.reset_http_activity()
+    monkeypatch.setenv("COLAB_HTTP_GRACE_SEC", "0.05")
+
+    # Non-interactive polling is only busy while actively in-flight
+    http_priority.begin_http_request(interactive=False)
+    assert http_priority.is_http_busy() is True
+    http_priority.end_http_request(interactive=False)
+    assert http_priority.is_http_busy() is False
+
+    # Interactive request holds the grace window briefly after completion
+    http_priority.begin_http_request(interactive=True)
+    assert http_priority.is_http_busy() is True
+    http_priority.end_http_request(interactive=True)
+    assert http_priority.is_http_busy(window_sec=1.0) is True
+    http_priority.reset_http_activity()
+    assert http_priority.is_http_busy() is False
+
+    # Verify _copy_to_drive yields while HTTP is busy and resumes once HTTP becomes idle
+    downloads, ctx, _runtime, _drive, _progress = _load_downloads(monkeypatch, tmp_path)
+    src = tmp_path / "local.bin"
+    dst = tmp_path / "drive" / "local.bin"
+    payload = b"hello-drive-priority"
+    src.write_bytes(payload)
+
+    ctx._active = None
+    ctx._queue = []
+    lock = threading.Lock()
+    state = {"active": True}
+    cancel = threading.Event()
+    monkeypatch.setattr(downloads, "_VERIFY_CHUNK_SIZE", 5)
+
+    http_priority.begin_http_request(interactive=True)
+    done = threading.Event()
+    errors: list[BaseException] = []
+
+    def _run_copy():
+        try:
+            downloads._copy_to_drive(src, dst, {"name": "local.bin"}, lock, state, cancel)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_run_copy, daemon=True)
+    worker.start()
+
+    # Give worker a moment to hit the HTTP-busy gate before any chunk is copied
+    time.sleep(0.1)
+    assert not done.is_set()
+    assert not dst.exists()
+
+    # Release HTTP request and wait for grace window to expire -> copy completes
+    http_priority.end_http_request(interactive=True)
+    assert done.wait(timeout=3.0)
+    assert not errors
+    assert dst.read_bytes() == payload
+    http_priority.reset_http_activity()

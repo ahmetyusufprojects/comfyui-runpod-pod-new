@@ -17,6 +17,19 @@ from typing import Any
 from .health import create_health_router
 from .legacy import dispatch_legacy
 
+try:
+    from pod_setup_modules.http_priority import (
+        POLLING_PATHS as _HTTP_POLLING_PATHS,
+        begin_http_request as _begin_http_request,
+        end_http_request as _end_http_request,
+    )
+except ImportError:
+    from ..pod_setup_modules.http_priority import (
+        POLLING_PATHS as _HTTP_POLLING_PATHS,
+        begin_http_request as _begin_http_request,
+        end_http_request as _end_http_request,
+    )
+
 MAIN_PORT = 8189
 SETUP_PORT = 8192
 SUPPORTED_PORTS = frozenset((MAIN_PORT, SETUP_PORT))
@@ -49,6 +62,16 @@ def create_legacy_app(handler_class: Type, *, port: int, title: str | None = Non
     )
     app.state.legacy_handler_class = handler_class
     app.state.legacy_server_port = port
+
+    @app.middleware("http")
+    async def _track_http_priority(request: Request, call_next):
+        path = request.url.path or "/"
+        interactive = path not in _HTTP_POLLING_PATHS
+        _begin_http_request(interactive=interactive)
+        try:
+            return await call_next(request)
+        finally:
+            _end_http_request(interactive=interactive)
 
     if health_provider is not None:
         health_path = "/api/setup-state" if port == SETUP_PORT else "/api/sunucu-hazir"
