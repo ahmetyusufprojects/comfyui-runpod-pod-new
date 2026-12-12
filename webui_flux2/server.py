@@ -88,6 +88,38 @@ _r2_jobs_lock = threading.RLock()
 _r2_jobs = set()
 
 
+def _inject_webui_port_meta(html_bytes, port):
+    """Inject the serving port meta tag into the SPA HTML head in memory."""
+    text = html_bytes.decode("utf-8")
+    meta = f'<meta name="webui-port" content="{int(port)}">'
+    updated, count = re.subn(r"(<head\b[^>]*>)", rf"\1\n    {meta}", text, count=1, flags=re.IGNORECASE)
+    if count == 0:
+        updated = meta + "\n" + text
+    return updated.encode("utf-8")
+
+
+def _allowed_tunnel_origins():
+    """Return configured HTTPS tunnel hostnames or dot-prefixed domain suffixes."""
+    raw = os.environ.get("WEBUI_ALLOWED_ORIGINS", "")
+    return [item.strip().lower() for item in raw.split(",") if item.strip() and item.strip() != "."]
+
+
+def _is_allowed_tunnel_origin(parca, allowed_origins):
+    """Allow Origin/Referer only for configured HTTPS tunnel hostnames."""
+    if not allowed_origins or parca.scheme != "https" or parca.port not in (None, 443):
+        return False
+    origin_host = (parca.hostname or "").lower()
+    if not origin_host:
+        return False
+    for entry in allowed_origins:
+        if entry.startswith("."):
+            if len(entry) > 1 and origin_host.endswith(entry):
+                return True
+        elif origin_host == entry:
+            return True
+    return False
+
+
 def _backup_upload_path(token):
     if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token):
         return None
@@ -1845,7 +1877,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _serve_react_preview(self, parsed):
         root = os.path.join(BASE_DIR, "frontend-dist")
-        if parsed.path in ("/", "/index.html"):
+        is_html = parsed.path in ("/", "/index.html")
+        if is_html:
             path = os.path.join(root, "index.html")
             content_type = "text/html; charset=utf-8"
         elif parsed.path.startswith("/assets/"):
@@ -1862,9 +1895,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         try:
             with open(path, "rb") as stream:
-                self._send(200, stream.read(), content_type)
+                body = stream.read()
         except OSError:
             self._send(404, '{"hata":"bulunamadi"}')
+            return
+        if is_html:
+            port = SETUP_PORT if getattr(self.server, "server_port", 8189) == SETUP_PORT else 8189
+            body = _inject_webui_port_meta(body, port)
+        self._send(200, body, content_type)
 
     # --- Auth guard'lari: tum veri/is endpoint'leri buradan gecer ---
     def _cerez_token(self):
@@ -1954,6 +1992,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pod_id = os.environ.get("RUNPOD_POD_ID", "") if RUNPOD_MODE else ""
         proxy_port = getattr(self.server, "server_port", 8189)
         proxy_host = f"{pod_id.lower()}-{proxy_port}.proxy.runpod.net" if pod_id else None
+        allowed_origins = _allowed_tunnel_origins()
         for baslik in ("Origin", "Referer"):
             deger = self.headers.get(baslik)
             if not deger:
@@ -1963,7 +2002,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 origin_host = (parca.hostname or "").lower()
                 pod_proxy = (origin_host == proxy_host and parca.scheme == "https"
                              and parca.port in (None, 443))
-                if origin_host != host and not pod_proxy:
+                tunnel_ok = _is_allowed_tunnel_origin(parca, allowed_origins)
+                if origin_host != host and not pod_proxy and not tunnel_ok:
                     self._send(403, '{"hata":"origin hatasi"}')
                     return False
             except Exception:

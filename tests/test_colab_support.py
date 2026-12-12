@@ -1,0 +1,343 @@
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WEBUI_DIR = REPO_ROOT / "webui_flux2"
+if str(WEBUI_DIR) not in sys.path:
+    sys.path.insert(0, str(WEBUI_DIR))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def _load_storage(monkeypatch, tmp_path: Path):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(parents=True, exist_ok=True)
+    ctx = SimpleNamespace(
+        Path=Path,
+        os=os,
+        shutil=shutil,
+        fcntl=__import__("fcntl"),
+        ROOT=runtime,
+        COMFY=runtime / "ComfyUI",
+        LLAMA_RELEASE={},
+        CATALOG={},
+        _lock=threading.Lock(),
+        _active=None,
+        _queue=[],
+        _comfy_process=None,
+        _data_lock=None,
+        _flex=None,
+        _ready=False,
+        _system_settings_path=None,
+        _storage_mode="unknown",
+        _state={},
+        _active_progress={},
+        _last_console_progress={},
+        _stop_process=lambda _proc: None,
+        _system_settings_read=lambda: {"default_download_order": [], "loras": [], "auto_download": False},
+        _model_instances_apply=lambda _s: None,
+        _register_lora_groups=lambda _s: None,
+        _system_settings_write=lambda _s: None,
+        _apply_saved_links=lambda _s: None,
+        _system_settings_versions=lambda: [],
+    )
+    monkeypatch.setitem(sys.modules, "pod_setup", ctx)
+    sys.modules.pop("pod_setup_modules.storage", None)
+    storage = importlib.import_module("pod_setup_modules.storage")
+    ctx.validate_mount = storage.validate_mount
+    return storage, ctx
+
+
+def test_validate_mount_accepts_non_root_mount_subdirectory(monkeypatch, tmp_path):
+    storage, _ctx = _load_storage(monkeypatch, tmp_path)
+    fake_mountinfo = "\n".join(
+        [
+            "29 1 0:25 / / rw,relatime - overlay overlay rw",
+            "105 29 0:55 / /content/drive rw,nosuid,nodev - fuse.drive drive rw",
+        ]
+    )
+    original_read_text = Path.read_text
+
+    def fake_read_text(self, *args, **kwargs):
+        if str(self) == "/proc/self/mountinfo":
+            return fake_mountinfo
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+    monkeypatch.setenv("POD_VOLUME_MOUNT", "/content/drive/MyDrive/MoodyWebUI")
+    monkeypatch.setenv("POD_ALLOW_EPHEMERAL_DATA", "0")
+
+    assert storage.validate_mount() == Path("/content/drive/MyDrive/MoodyWebUI")
+
+
+def test_validate_mount_rejects_path_backed_only_by_root(monkeypatch, tmp_path):
+    storage, _ctx = _load_storage(monkeypatch, tmp_path)
+    fake_mountinfo = "\n".join(
+        [
+            "29 1 0:25 / / rw,relatime - overlay overlay rw",
+            "30 29 0:26 / /proc rw,nosuid,nodev,noexec - proc proc rw",
+        ]
+    )
+    original_read_text = Path.read_text
+
+    def fake_read_text(self, *args, **kwargs):
+        if str(self) == "/proc/self/mountinfo":
+            return fake_mountinfo
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+    monkeypatch.setenv("POD_VOLUME_MOUNT", "/content/drive/MyDrive/MoodyWebUI")
+    monkeypatch.setenv("POD_ALLOW_EPHEMERAL_DATA", "0")
+
+    try:
+        storage.validate_mount()
+    except RuntimeError as exc:
+        assert "Kalıcı volume bağlı değil" in str(exc)
+    else:
+        raise AssertionError("Expected RuntimeError when only / is mounted")
+
+    monkeypatch.setenv("POD_ALLOW_EPHEMERAL_DATA", "1")
+    assert storage.validate_mount() == Path("/")
+
+
+def test_prepare_data_creates_active_mount_subdir_and_validates_flex_prefix(monkeypatch, tmp_path):
+    storage, ctx = _load_storage(monkeypatch, tmp_path)
+    target_mount = tmp_path / "drive" / "MyDrive" / "MoodyWebUI"
+    assert not target_mount.exists()
+
+    ctx.validate_mount = lambda: target_mount.resolve()
+    monkeypatch.setenv("POD_VOLUME_MOUNT", str(target_mount))
+    monkeypatch.setenv("POD_FLEX_PREFIX", "flex")
+    monkeypatch.setenv("POD_FLEX_ENCRYPTION_KEY", "test-key")
+    monkeypatch.setenv("WEBUI_AUTO_DOWNLOAD", "0")
+
+    accounts = SimpleNamespace(dosya=str(ctx.ROOT / "user-data" / "kullanicilar.json"), kurulu_mu=lambda: False)
+    try:
+        storage.prepare_data(str(ctx.ROOT / "user-data"), accounts)
+        assert target_mount.is_dir()
+        assert (target_mount / "flex").is_dir()
+        assert ctx._storage_mode == "persistent"
+    finally:
+        if ctx._data_lock is not None:
+            ctx._data_lock.close()
+
+
+def test_prepare_data_rejects_traversal_flex_prefix(monkeypatch, tmp_path):
+    storage, ctx = _load_storage(monkeypatch, tmp_path)
+    target_mount = tmp_path / "drive" / "MyDrive" / "MoodyWebUI"
+    ctx.validate_mount = lambda: target_mount.resolve()
+    monkeypatch.setenv("POD_VOLUME_MOUNT", str(target_mount))
+    monkeypatch.setenv("POD_FLEX_PREFIX", "../escape")
+    monkeypatch.setenv("POD_FLEX_ENCRYPTION_KEY", "test-key")
+
+    accounts = SimpleNamespace(dosya=str(ctx.ROOT / "user-data" / "kullanicilar.json"), kurulu_mu=lambda: False)
+    try:
+        storage.prepare_data(str(ctx.ROOT / "user-data"), accounts)
+    except RuntimeError as exc:
+        assert "Flex dizini" in str(exc)
+    else:
+        raise AssertionError("Expected RuntimeError for invalid POD_FLEX_PREFIX")
+
+
+def test_clear_rebuildable_storage_never_deletes_symlinked_drive_models(monkeypatch, tmp_path):
+    storage, ctx = _load_storage(monkeypatch, tmp_path)
+    drive_root = tmp_path / "drive" / "MyDrive" / "MoodyWebUI"
+    drive_models = drive_root / "models"
+    (drive_models / "diffusion_models").mkdir(parents=True)
+    model_file = drive_models / "diffusion_models" / "zimage.safetensors"
+    model_file.write_bytes(b"precious-weights")
+
+    ctx.COMFY.mkdir(parents=True)
+    (ctx.COMFY / "main.py").write_text("# comfy", encoding="utf-8")
+    (ctx.COMFY / "models").symlink_to(drive_models)
+    user_data = ctx.ROOT / "user-data"
+    user_data.mkdir(parents=True)
+
+    monkeypatch.setenv("WEBUI_DATA_ROOT", str(user_data))
+    monkeypatch.setenv("POD_VOLUME_MOUNT", str(drive_root))
+    monkeypatch.delenv("POD_MODEL_STORAGE", raising=False)
+    monkeypatch.setitem(sys.modules, "llm", SimpleNamespace(durdur=lambda: None))
+    monkeypatch.setitem(sys.modules, "prompt_translation", SimpleNamespace(modeli_bosalt=lambda: None))
+
+    storage.clear_rebuildable_storage()
+
+    assert not ctx.COMFY.exists()
+    assert model_file.is_file()
+    assert model_file.read_bytes() == b"precious-weights"
+
+
+def _make_handler(server_port: int, headers: dict[str, str]):
+    import server
+
+    handler = server.Handler.__new__(server.Handler)
+    handler.headers = headers
+    handler.server = SimpleNamespace(server_port=server_port)
+    sent: list[tuple[int, bytes, str]] = []
+
+    def fake_send(code, body, ctype="application/json", ek_baslik=None):
+        raw = body.encode("utf-8") if isinstance(body, str) else body
+        sent.append((code, raw, ctype))
+
+    handler._send = fake_send
+    return handler, sent
+
+
+def test_origin_kontrol_allows_configured_https_origins_and_suffixes(monkeypatch):
+    monkeypatch.setenv("WEBUI_ALLOWED_ORIGINS", "abc.trycloudflare.com,.colab.googleusercontent.com")
+
+    ok_exact, sent_exact = _make_handler(
+        8189, {"Host": "127.0.0.1:8189", "Origin": "https://abc.trycloudflare.com"}
+    )
+    assert ok_exact._origin_kontrol() is True
+    assert sent_exact == []
+
+    ok_suffix, sent_suffix = _make_handler(
+        8192, {"Host": "127.0.0.1:8192", "Origin": "https://user-123.colab.googleusercontent.com"}
+    )
+    assert ok_suffix._origin_kontrol() is True
+    assert sent_suffix == []
+
+    bad_scheme, sent_bad_scheme = _make_handler(
+        8189, {"Host": "127.0.0.1:8189", "Origin": "http://abc.trycloudflare.com"}
+    )
+    assert bad_scheme._origin_kontrol() is False
+    assert sent_bad_scheme[0][0] == 403
+
+    bad_host, sent_bad_host = _make_handler(
+        8189, {"Host": "127.0.0.1:8189", "Origin": "https://evil.trycloudflare.com"}
+    )
+    assert bad_host._origin_kontrol() is False
+    assert sent_bad_host[0][0] == 403
+
+    bad_suffix, sent_bad_suffix = _make_handler(
+        8189, {"Host": "127.0.0.1:8189", "Origin": "https://evilcolab.googleusercontent.com"}
+    )
+    assert bad_suffix._origin_kontrol() is False
+    assert sent_bad_suffix[0][0] == 403
+
+
+def test_serve_react_preview_injects_webui_port_meta(monkeypatch, tmp_path):
+    import urllib.parse
+    import server
+
+    dist = tmp_path / "frontend-dist"
+    assets = dist / "assets"
+    assets.mkdir(parents=True)
+    (dist / "index.html").write_text("<html><head><title>App</title></head><body></body></html>", encoding="utf-8")
+    (assets / "app.js").write_text("console.log('ok');", encoding="utf-8")
+    monkeypatch.setattr(server, "BASE_DIR", str(tmp_path))
+
+    setup_handler, setup_sent = _make_handler(8192, {})
+    setup_handler._serve_react_preview(urllib.parse.urlparse("/"))
+    assert setup_sent[0][0] == 200
+    assert b'<meta name="webui-port" content="8192">' in setup_sent[0][1]
+
+    main_handler, main_sent = _make_handler(8189, {})
+    main_handler._serve_react_preview(urllib.parse.urlparse("/index.html"))
+    assert main_sent[0][0] == 200
+    assert b'<meta name="webui-port" content="8189">' in main_sent[0][1]
+
+    asset_handler, asset_sent = _make_handler(8192, {})
+    asset_handler._serve_react_preview(urllib.parse.urlparse("/assets/app.js"))
+    assert asset_sent[0][0] == 200
+    assert asset_sent[0][1] == b"console.log('ok');"
+
+
+def test_colab_launch_helpers_and_notebook_structure(monkeypatch, tmp_path):
+    from colab import launch
+
+    mountinfo = tmp_path / "mountinfo"
+    mydrive = tmp_path / "drive" / "MyDrive"
+    mydrive.mkdir(parents=True)
+
+    mountinfo.write_text("29 1 0:25 / / rw - overlay overlay rw\n", encoding="utf-8")
+    assert launch.verify_drive_mounted(tmp_path / "drive", mydrive, mountinfo) is False
+
+    mountinfo.write_text(
+        f"29 1 0:25 / / rw - overlay overlay rw\n105 29 0:55 / {tmp_path / 'drive'} rw - fuse.drive drive rw\n",
+        encoding="utf-8",
+    )
+    assert launch.verify_drive_mounted(tmp_path / "drive", mydrive, mountinfo) is True
+
+    assert launch.extract_trycloudflare_url("INF |  https://alpha-beta-123.trycloudflare.com  |") == "https://alpha-beta-123.trycloudflare.com"
+    assert launch.extract_trycloudflare_url("no tunnel here") is None
+
+    env = {"COLAB_NONINTERACTIVE": "1"}
+    launch.resolve_secrets(env)
+    assert env["POD_ALLOW_EPHEMERAL_DATA"] == "1"
+
+    env_with_key = {"COLAB_NONINTERACTIVE": "1", "POD_FLEX_ENCRYPTION_KEY": "secret"}
+    launch.resolve_secrets(env_with_key)
+    assert env_with_key["POD_ALLOW_EPHEMERAL_DATA"] == "0"
+
+    notebook_path = REPO_ROOT / "colab" / "ComfyUI_WebUI_Colab.ipynb"
+    notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+    assert notebook["nbformat"] == 4
+    assert len(notebook["cells"]) == 1
+    assert notebook["cells"][0]["cell_type"] == "code"
+    source = "".join(notebook["cells"][0]["source"])
+    assert "drive.mount" in source
+    assert "runpod/gallery-first" in source
+    assert "launch.py" in source
+
+
+def test_install_comfy_preserves_preexisting_models_symlink(monkeypatch, tmp_path):
+    runtime = tmp_path / "runtime"
+    comfy = runtime / "ComfyUI"
+    drive_models = tmp_path / "drive" / "MyDrive" / "MoodyWebUI" / "models"
+    drive_models.mkdir(parents=True)
+    marker_file = drive_models / "checkpoints" / "existing.safetensors"
+    marker_file.parent.mkdir(parents=True)
+    marker_file.write_bytes(b"keep-me")
+    comfy.mkdir(parents=True)
+    (comfy / "models").symlink_to(drive_models)
+
+    src_repo = tmp_path / "fake-comfy-src"
+    (src_repo / "models" / "checkpoints").mkdir(parents=True)
+    (src_repo / "models" / "checkpoints" / "put_here").write_text("placeholder", encoding="utf-8")
+    (src_repo / "main.py").write_text("print('comfy')", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=src_repo, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=src_repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=src_repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=src_repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=src_repo, check=True, stdout=subprocess.DEVNULL)
+
+    import shutil as _shutil
+    import time as _time
+
+    def fake_command(cmd, _label, cwd=None, cancel=None):
+        if cmd[:2] == ["git", "fetch"]:
+            cmd = ["git", "fetch", "--depth", "1", str(src_repo), "HEAD"]
+        if cmd[0] == "git":
+            subprocess.run(cmd, cwd=cwd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    ctx = SimpleNamespace(
+        COMFY=comfy,
+        ROOT=runtime,
+        COMFY_REF="HEAD",
+        os=os,
+        shutil=_shutil,
+        time=_time,
+        subprocess=subprocess,
+        sys=sys,
+        _command=fake_command,
+    )
+    monkeypatch.setitem(sys.modules, "pod_setup", ctx)
+    sys.modules.pop("pod_setup_modules.installer", None)
+    installer = importlib.import_module("pod_setup_modules.installer")
+
+    installer._install_comfy(threading.Event())
+
+    assert (comfy / ".pod-ready").read_text(encoding="utf-8") == "HEAD"
+    assert (comfy / "models").is_symlink()
+    assert (comfy / "models").resolve() == drive_models.resolve()
+    assert marker_file.read_bytes() == b"keep-me"

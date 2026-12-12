@@ -11,6 +11,8 @@ def prepare_data(data_root, accounts):
     mount = _ctx.validate_mount()
     target = _ctx.Path(data_root).resolve()
     volume_attached = mount == requested_mount and mount != _ctx.Path("/")
+    if volume_attached:
+        mount.mkdir(parents=True, exist_ok=True)
     _ctx._flex = None
     flex_prefix = _ctx.os.environ.get("POD_FLEX_PREFIX")
     flex_key = _ctx.os.environ.get("POD_FLEX_ENCRYPTION_KEY", "")
@@ -83,12 +85,19 @@ def prepare_data(data_root, accounts):
 
 
 def validate_mount():
+    root = _ctx.Path("/")
     mount = _ctx.Path(_ctx.os.environ.get("POD_VOLUME_MOUNT", "/workspace")).resolve()
     mounts = _ctx.Path("/proc/self/mountinfo").read_text().splitlines()
-    if mount != _ctx.Path("/") and any(line.split()[4] == str(mount) for line in mounts):
-        return mount
+    if mount != root:
+        for line in mounts:
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            mp = _ctx.Path(parts[4].replace("\\040", " ")).resolve()
+            if mp != root and (mount == mp or mount.is_relative_to(mp)):
+                return mount
     if _ctx.os.environ.get("POD_ALLOW_EPHEMERAL_DATA", "1") == "1":
-        return _ctx.Path("/")
+        return root
     raise RuntimeError("Kalıcı volume bağlı değil.")
 
 

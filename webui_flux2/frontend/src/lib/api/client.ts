@@ -85,5 +85,10 @@ export function getWebUiPort(location: Pick<Location, "port"> & Partial<Pick<Loc
   const surface = new URLSearchParams(location.search ?? "").get("surface");
   if (surface === "setup") return 8192;
   if (surface === "main") return 8189;
+  const metaPort = typeof document !== "undefined"
+    ? document.querySelector('meta[name="webui-port"]')?.getAttribute("content")
+    : null;
+  if (metaPort === "8192") return 8192;
+  if (metaPort === "8189") return 8189;
   return import.meta.env.VITE_TARGET_PORT === "8192" ? 8192 : 8189;
 }

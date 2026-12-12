@@ -459,12 +459,22 @@ def _install_comfy(cancel):
             log.write(f"[timing] {label}: {elapsed:.1f} sn\n")
 
     before = _ctx.time.monotonic()
+    models_link = _ctx.COMFY / "models"
+    models_link_target = _ctx.os.readlink(models_link) if models_link.is_symlink() else None
+    if models_link_target is not None:
+        models_link.unlink()
     if not (_ctx.COMFY / ".git").is_dir():
         _ctx._command(["git", "init", str(_ctx.COMFY)], "ComfyUI klasörü", cancel=cancel)
     _ctx._command(["git", "fetch", "--depth", "1", "https://github.com/Comfy-Org/ComfyUI.git",
               _ctx.COMFY_REF], "ComfyUI indirmesi", cwd=_ctx.COMFY, cancel=cancel)
     _ctx._command(["git", "checkout", "--detach", "FETCH_HEAD"], "ComfyUI sürümü",
              cwd=_ctx.COMFY, cancel=cancel)
+    if models_link_target is not None:
+        if models_link.is_symlink():
+            models_link.unlink()
+        elif models_link.exists():
+            _ctx.shutil.rmtree(models_link)
+        models_link.symlink_to(models_link_target)
     stage_done("ComfyUI kodu", before)
     env = _ctx.ROOT / "comfy-venv"
     if env.exists():

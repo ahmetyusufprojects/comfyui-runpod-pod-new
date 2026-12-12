@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getWebUiPort, statusApi } from "./client";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  document.querySelectorAll('meta[name="webui-port"]').forEach((el) => el.remove());
+});
 
 describe("status API client", () => {
   it("8189 için ana sağlık uç noktasını çağırır", async () => {
@@ -24,5 +27,16 @@ describe("status API client", () => {
     expect(getWebUiPort({ port: "5173", search: "?surface=setup" })).toBe(8192);
     expect(getWebUiPort({ port: "", hostname: "abc-8192.proxy.runpod.net" })).toBe(8192);
     expect(getWebUiPort({ port: "", hostname: "abc-8189.proxy.runpod.net" })).toBe(8189);
+  });
+
+  it("tünel arkasında webui-port meta etiketini kullanır", () => {
+    const meta = document.createElement("meta");
+    meta.setAttribute("name", "webui-port");
+    meta.setAttribute("content", "8192");
+    document.head.appendChild(meta);
+
+    expect(getWebUiPort({ port: "", hostname: "abc.trycloudflare.com" })).toBe(8192);
+    expect(getWebUiPort({ port: "", hostname: "abc.trycloudflare.com", search: "?surface=main" })).toBe(8189);
+    expect(getWebUiPort({ port: "8189", hostname: "abc.trycloudflare.com" })).toBe(8189);
   });
 });
