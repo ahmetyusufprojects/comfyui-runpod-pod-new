@@ -966,7 +966,15 @@ $('logout').addEventListener('click',async()=>{
 $('refresh').addEventListener('click',refresh);
 $('updateApp').addEventListener('click',async()=>{
   const status=$('updateAppStatus'), button=$('updateApp');
-  button.disabled=true; status.textContent='Güncelleme hazırlanıyor…';
+  const hasActiveDownloads=Boolean(lastStatus && (
+    lastStatus.aktif
+    || (Array.isArray(lastStatus.sirada) && lastStatus.sirada.length>0)
+    || (lastStatus.drive_sync && (lastStatus.drive_sync.active || lastStatus.drive_sync.waiting_for_downloads))
+  ));
+  button.disabled=true;
+  status.textContent=hasActiveDownloads
+    ? 'İndirme duraklatılıp güncelleme başlatılıyor…'
+    : 'Güncelleme hazırlanıyor…';
   try{
     await api('/api/app-update',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
     let disconnected=false;

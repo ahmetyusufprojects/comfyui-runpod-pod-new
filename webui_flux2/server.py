@@ -246,15 +246,53 @@ def _sistem_yedegi_hazirla(parola, medya_haric=False):
             _kapatma_istegi.clear()
         _system_backup_lock.release()
 
+def _pause_downloads_for_update():
+    """Pause active/queued downloads and Drive sync before an app update, saving resume order."""
+    with pod_setup._lock:
+        active_group = getattr(pod_setup, "_active", None)
+        queued_groups = list(getattr(pod_setup, "_queue", []) or [])
+    paused_groups = []
+    for group in ([active_group] if active_group else []) + queued_groups:
+        if isinstance(group, str) and group and group not in paused_groups:
+            paused_groups.append(group)
+    if paused_groups:
+        app_update.ROOT.mkdir(parents=True, exist_ok=True)
+        (app_update.ROOT / "resume-downloads.json").write_text(
+            json.dumps({"groups": paused_groups}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        cancel_fn = getattr(pod_setup, "cancel", None)
+        if callable(cancel_fn):
+            # Cancel queued groups first so the worker does not start the next item
+            # while the active download subprocess is being terminated.
+            for group in reversed(queued_groups):
+                try:
+                    cancel_fn(group)
+                except (RuntimeError, ValueError):
+                    pass
+            if active_group:
+                try:
+                    cancel_fn(active_group)
+                except (RuntimeError, ValueError):
+                    pass
+        worker = getattr(pod_setup, "_thread", None)
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=5.0)
+    cancel_drive_sync_fn = getattr(pod_setup, "cancel_drive_sync", None)
+    if callable(cancel_drive_sync_fn):
+        cancel_drive_sync_fn()
+    return paused_groups
+
+
 def _app_update_worker():
     global _app_update_state
     try:
         commit = app_update.prepare()
-        with _isler_kilit, pod_setup._lock:
-            if (_kuyruk_calismasi or _ceviri_calismasi or _kuyruk or _ceviri_kuyrugu
-                    or pod_setup._active or pod_setup._queue):
-                raise RuntimeError("Önce üretim ve indirme işlerinin tamamlanmasını bekleyin.")
+        with _isler_kilit:
+            if _kuyruk_calismasi or _ceviri_calismasi or _kuyruk or _ceviri_kuyrugu:
+                raise RuntimeError("Önce üretim ve sohbet işlerinin tamamlanmasını bekleyin.")
             _kapatma_istegi.set()
+        _pause_downloads_for_update()
         _app_update_state = {"status": "restarting", "commit": commit}
         duzgun_kapat()
         process = pod_setup._comfy_process
@@ -2315,6 +2353,50 @@ def _maybe_start_restored_comfy():
             _system_event('Önbellekten ComfyUI başlatılamadı: ' + type(exc).__name__)
 
 
+def _maybe_resume_paused_downloads():
+    """Consume resume-downloads.json after an app-update restart and re-enqueue groups in order."""
+    marker = app_update.ROOT / "resume-downloads.json"
+    if not marker.is_file():
+        return []
+    groups = []
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+        raw_groups = payload.get("groups") if isinstance(payload, dict) else payload
+        if isinstance(raw_groups, list):
+            for group in raw_groups:
+                if isinstance(group, str) and group and group not in groups:
+                    groups.append(group)
+    except Exception as exc:
+        _system_event("Duraklatılan indirmeler okunamadı: " + type(exc).__name__)
+        groups = []
+    finally:
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if not groups:
+        return []
+    start_order_fn = getattr(pod_setup, "start_order", None)
+    if callable(start_order_fn):
+        try:
+            start_order_fn(groups)
+            return groups
+        except Exception as exc:
+            _system_event("Duraklatılan indirmeler yeniden başlatılamadı: " + type(exc).__name__)
+            return []
+    enqueue_fn = getattr(pod_setup, "enqueue", None) or getattr(pod_setup, "start", None)
+    if callable(enqueue_fn):
+        resumed = []
+        for group in groups:
+            try:
+                enqueue_fn(group)
+                resumed.append(group)
+            except Exception as exc:
+                _system_event("Duraklatılan indirme sıraya alınamadı: " + type(exc).__name__)
+        return resumed
+    return []
+
+
 def _runpod_prepare():
     """Prepare RunPod persistence and services while installer stays available."""
     global _startup_error
@@ -2325,6 +2407,7 @@ def _runpod_prepare():
         _auth_store.kalici_kopya = pod_setup.checkpoint
         _start_colab_drive_sync_thread()
         _maybe_start_restored_comfy()
+        _maybe_resume_paused_downloads()
     except Exception as exc:
         _startup_error = type(exc).__name__
         detail = " ".join(str(exc).split())
@@ -2433,6 +2516,7 @@ if __name__ == "__main__":
             kasa.kalici_kopya = pod_setup.checkpoint
             _auth_store.kalici_kopya = pod_setup.checkpoint
             _maybe_start_restored_comfy()
+            _maybe_resume_paused_downloads()
         except Exception as exc:
             _startup_error = type(exc).__name__
             detail = " ".join(str(exc).split())

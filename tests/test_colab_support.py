@@ -1940,3 +1940,83 @@ def test_setup_post_route_handles_save_to_drive_and_cancel_drive_sync(monkeypatc
     ]
 
 
+def test_colab_app_update_pauses_active_downloads_queue_and_drive_sync(monkeypatch, tmp_path):
+    import app_update
+    import server
+
+    monkeypatch.setenv("WEBUI_COLAB", "1")
+    monkeypatch.setenv("POD_RUNTIME_ROOT", str(tmp_path))
+    update_root = tmp_path / "app-update"
+    monkeypatch.setattr(app_update, "ROOT", update_root)
+    monkeypatch.setattr(server, "app_update", app_update, raising=False)
+    monkeypatch.setattr(server, "is_colab_mode", lambda: True)
+    monkeypatch.setattr(app_update, "prepare", lambda: "d" * 40)
+    monkeypatch.setattr(server, "duzgun_kapat", lambda: None)
+
+    cancelled_groups: list[str] = []
+    drive_sync_cancelled: list[bool] = []
+
+    fake_pod_setup = SimpleNamespace(
+        _comfy_process=None,
+        _lock=threading.Lock(),
+        _active="zimage",
+        _queue=["flux", "zimage", "llm_4b"],
+        _thread=None,
+        cancel=lambda group: cancelled_groups.append(group),
+        cancel_drive_sync=lambda: drive_sync_cancelled.append(True),
+    )
+    monkeypatch.setattr(server, "pod_setup", fake_pod_setup, raising=False)
+    monkeypatch.setattr(server, "_kapatma_istegi", threading.Event())
+    monkeypatch.setattr(server, "_app_update_state", {"status": "idle"})
+    monkeypatch.setattr(server, "_kuyruk_calismasi", False)
+    monkeypatch.setattr(server, "_ceviri_calismasi", False)
+    monkeypatch.setattr(server, "_kuyruk", [])
+    monkeypatch.setattr(server, "_ceviri_kuyrugu", [])
+    monkeypatch.setattr(server.os, "kill", lambda pid, sig: None)
+
+    assert server._app_update_lock.acquire(blocking=False)
+    server._app_update_worker()
+
+    assert server._app_update_state.get("status") == "restarting", server._app_update_state
+    assert drive_sync_cancelled == [True]
+    assert set(cancelled_groups) == {"zimage", "flux", "llm_4b"}
+    assert cancelled_groups[-1] == "zimage"
+
+    resume_marker = update_root / "resume-downloads.json"
+    assert resume_marker.is_file()
+    payload = json.loads(resume_marker.read_text(encoding="utf-8"))
+    assert payload == {"groups": ["zimage", "flux", "llm_4b"]}
+    assert (tmp_path / "colab-restart.json").is_file()
+
+
+def test_startup_resume_paused_downloads_consumes_marker_and_enqueues_in_order(monkeypatch, tmp_path):
+    import app_update
+    import server
+
+    update_root = tmp_path / "app-update"
+    update_root.mkdir(parents=True, exist_ok=True)
+    resume_marker = update_root / "resume-downloads.json"
+    resume_marker.write_text(
+        json.dumps({"groups": ["zimage", "flux", "zimage", "llm_4b"]}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(app_update, "ROOT", update_root)
+    monkeypatch.setattr(server, "app_update", app_update, raising=False)
+
+    requeued: list[list[str]] = []
+    monkeypatch.setattr(
+        server,
+        "pod_setup",
+        SimpleNamespace(start_order=lambda groups: requeued.append(list(groups)) or len(groups)),
+        raising=False,
+    )
+
+    resumed = server._maybe_resume_paused_downloads()
+
+    assert resumed == ["zimage", "flux", "llm_4b"]
+    assert requeued == [["zimage", "flux", "llm_4b"]]
+    assert not resume_marker.exists()
+
+
+
