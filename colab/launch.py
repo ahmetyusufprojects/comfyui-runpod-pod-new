@@ -5,7 +5,6 @@ from __future__ import annotations
 import getpass
 import hashlib
 import html
-import importlib.util
 import os
 import re
 import shutil
@@ -27,6 +26,7 @@ FRONTEND_DIST_DIR = WEBUI_DIR / "frontend-dist"
 MODELS_CATALOG = REPO_ROOT / "docker" / "models.json"
 
 VENV_DIR = Path("/opt/webui-venv")
+VENV_PYTHON_VERSION = "3.12"
 NODE_DIR = Path("/opt/node")
 CLOUDFLARED_BIN = Path(os.environ.get("CLOUDFLARED_BIN", "/opt/bin/cloudflared"))
 
@@ -78,29 +78,130 @@ def verify_drive_mounted(
     return False
 
 
+def _run_checked(
+    cmd: list[str],
+    *,
+    label: str,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a command and print stdout/stderr cleanly to stderr if it fails."""
+    proc = subprocess.run(cmd, env=env, cwd=cwd, text=True, capture_output=True)
+    if proc.returncode != 0:
+        details = "\n".join(
+            part.strip()
+            for part in (proc.stdout, proc.stderr)
+            if part and part.strip()
+        )
+        if details:
+            print(f"[colab] {label} hatası:\n{details}", file=sys.stderr, flush=True)
+        raise subprocess.CalledProcessError(
+            proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr
+        )
+    return proc
+
+
 def ensure_system_packages() -> None:
-    """Install missing apt packages (gnupg, ffmpeg, python3-venv if needed)."""
+    """Install missing apt packages (gnupg, ffmpeg)."""
     missing = []
     if shutil.which("gpg") is None:
         missing.append("gnupg")
     if shutil.which("ffmpeg") is None:
         missing.append("ffmpeg")
-    if not (VENV_DIR / "bin" / "python").is_file() and importlib.util.find_spec("ensurepip") is None:
-        missing.append("python3-venv")
     if not missing:
         return
     print(f"[colab] Eksik sistem paketleri kuruluyor: {', '.join(missing)}", flush=True)
     env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
-    subprocess.run(["apt-get", "update", "-qq"], check=True, env=env)
-    subprocess.run(
+    _run_checked(["apt-get", "update", "-qq"], label="apt-get update", env=env)
+    _run_checked(
         ["apt-get", "install", "-y", "-qq", "--no-install-recommends", *missing],
-        check=True,
+        label="apt-get install",
         env=env,
     )
 
 
+def _find_uv() -> Path | None:
+    candidates: list[Path] = []
+    which_uv = shutil.which("uv")
+    if which_uv:
+        candidates.append(Path(which_uv))
+    candidates.extend(
+        [
+            VENV_DIR / "bin" / "uv",
+            Path(sys.executable).parent / "uv",
+            Path("/usr/local/bin/uv"),
+            Path.home() / ".local" / "bin" / "uv",
+            Path.home() / ".cargo" / "bin" / "uv",
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _ensure_uv_bootstrap() -> Path | None:
+    """Locate uv or install it via pip or the standalone installer."""
+    existing = _find_uv()
+    if existing is not None:
+        return existing
+
+    print("[colab] uv kuruluyor...", flush=True)
+    try:
+        _run_checked(
+            [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "uv==0.13.7"],
+            label="pip ile uv kurulumu",
+        )
+        found = _find_uv()
+        if found is not None:
+            return found
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[colab] pip ile uv kurulamadı ({exc}); standalone kurucu deneniyor...", flush=True)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="uv-install-") as tmp:
+            installer_script = Path(tmp) / "install.sh"
+            with urllib.request.urlopen("https://astral.sh/uv/install.sh", timeout=60) as resp, installer_script.open("wb") as out:
+                shutil.copyfileobj(resp, out)
+            _run_checked(["sh", str(installer_script)], label="standalone uv kurulumu")
+        found = _find_uv()
+        if found is not None:
+            return found
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[colab] Standalone uv kurulamadı ({exc}); venv yedek yolu kullanılacak.", flush=True)
+
+    return None
+
+
+def _create_venv_fallback(venv_dir: Path, python_bin: Path) -> None:
+    """Create a venv without uv using python3.X-venv or --without-pip + get-pip.py."""
+    ver_pkg = f"python{sys.version_info.major}.{sys.version_info.minor}-venv"
+    try:
+        env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+        _run_checked(["apt-get", "update", "-qq"], label="apt-get update", env=env)
+        _run_checked(
+            ["apt-get", "install", "-y", "-qq", "--no-install-recommends", ver_pkg],
+            label=f"{ver_pkg} kurulumu",
+            env=env,
+        )
+        _run_checked([sys.executable, "-m", "venv", "--clear", str(venv_dir)], label="python -m venv")
+        return
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[colab] {ver_pkg} ile venv oluşturulamadı ({exc}); --without-pip deneniyor...", flush=True)
+
+    _run_checked(
+        [sys.executable, "-m", "venv", "--clear", "--without-pip", str(venv_dir)],
+        label="python -m venv --without-pip",
+    )
+    with tempfile.TemporaryDirectory(prefix="get-pip-") as tmp:
+        get_pip = Path(tmp) / "get-pip.py"
+        with urllib.request.urlopen("https://bootstrap.pypa.io/get-pip.py", timeout=60) as resp, get_pip.open("wb") as out:
+            shutil.copyfileobj(resp, out)
+        _run_checked([str(python_bin), str(get_pip), "--no-cache-dir", "-q"], label="get-pip.py")
+
+
 def ensure_venv() -> tuple[Path, Path]:
-    """Create or reuse /opt/webui-venv with pinned runtime dependencies."""
+    """Create or reuse /opt/webui-venv with Python 3.12 and pinned runtime dependencies."""
     python_bin = VENV_DIR / "bin" / "python"
     uv_bin = VENV_DIR / "bin" / "uv"
     stamp_file = VENV_DIR / ".webui-packages-stamp"
@@ -114,18 +215,69 @@ def ensure_venv() -> tuple[Path, Path]:
     ):
         return python_bin, uv_bin
 
-    if not python_bin.is_file():
-        print(f"[colab] Python ortamı oluşturuluyor: {VENV_DIR}", flush=True)
-        subprocess.run([sys.executable, "-m", "venv", str(VENV_DIR)], check=True)
+    bootstrap_uv = _ensure_uv_bootstrap()
+    if bootstrap_uv is not None:
+        if not python_bin.is_file():
+            print(f"[colab] Python {VENV_PYTHON_VERSION} ortamı oluşturuluyor: {VENV_DIR}", flush=True)
+            try:
+                _run_checked(
+                    [
+                        str(bootstrap_uv),
+                        "venv",
+                        "--clear",
+                        "--seed",
+                        "--python",
+                        VENV_PYTHON_VERSION,
+                        str(VENV_DIR),
+                    ],
+                    label=f"uv venv (Python {VENV_PYTHON_VERSION})",
+                )
+            except subprocess.CalledProcessError:
+                print(
+                    f"[colab] Python {VENV_PYTHON_VERSION} ortamı oluşturulamadı; mevcut Python deneniyor...",
+                    flush=True,
+                )
+                _run_checked(
+                    [
+                        str(bootstrap_uv),
+                        "venv",
+                        "--clear",
+                        "--seed",
+                        "--python",
+                        sys.executable,
+                        str(VENV_DIR),
+                    ],
+                    label="uv venv",
+                )
 
-    print("[colab] Python bağımlılıkları kuruluyor...", flush=True)
-    pip_bin = VENV_DIR / "bin" / "pip"
-    subprocess.run(
-        [str(pip_bin), "install", "--no-cache-dir", "-q", *PINNED_VENV_PACKAGES],
-        check=True,
-    )
+        print("[colab] Python bağımlılıkları kuruluyor...", flush=True)
+        _run_checked(
+            [
+                str(bootstrap_uv),
+                "pip",
+                "install",
+                "--python",
+                str(python_bin),
+                "--no-cache",
+                "-q",
+                *PINNED_VENV_PACKAGES,
+            ],
+            label="uv pip install",
+        )
+    else:
+        if not python_bin.is_file():
+            print(f"[colab] Python ortamı oluşturuluyor: {VENV_DIR}", flush=True)
+            _create_venv_fallback(VENV_DIR, python_bin)
+
+        print("[colab] Python bağımlılıkları kuruluyor...", flush=True)
+        pip_bin = VENV_DIR / "bin" / "pip"
+        _run_checked(
+            [str(pip_bin), "install", "--no-cache-dir", "-q", *PINNED_VENV_PACKAGES],
+            label="pip install",
+        )
+
     stamp_file.write_text(expected_stamp + "\n", encoding="utf-8")
-    return python_bin, uv_bin
+    return python_bin, (uv_bin if uv_bin.is_file() else (bootstrap_uv or uv_bin))
 
 
 def parse_node_version(raw: str) -> tuple[int, int, int] | None:

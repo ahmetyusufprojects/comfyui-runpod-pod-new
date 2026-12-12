@@ -341,3 +341,121 @@ def test_install_comfy_preserves_preexisting_models_symlink(monkeypatch, tmp_pat
     assert (comfy / "models").is_symlink()
     assert (comfy / "models").resolve() == drive_models.resolve()
     assert marker_file.read_bytes() == b"keep-me"
+
+
+def test_ensure_system_packages_skips_python3_venv(monkeypatch):
+    from colab import launch
+
+    commands: list[list[str]] = []
+
+    def fake_which(name: str):
+        return None if name in ("gpg", "ffmpeg") else "/usr/bin/" + name
+
+    def fake_run(cmd, env=None, cwd=None, text=True, capture_output=True):
+        commands.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(launch.shutil, "which", fake_which)
+    monkeypatch.setattr(launch.subprocess, "run", fake_run)
+
+    launch.ensure_system_packages()
+
+    assert commands[0] == ["apt-get", "update", "-qq"]
+    assert commands[1][:4] == ["apt-get", "install", "-y", "-qq"]
+    assert "gnupg" in commands[1]
+    assert "ffmpeg" in commands[1]
+    assert "python3-venv" not in commands[1]
+
+
+def test_ensure_venv_uses_uv_python_312_and_reuses_stamped_venv(monkeypatch, tmp_path):
+    from colab import launch
+
+    venv_dir = tmp_path / "webui-venv"
+    fake_uv = tmp_path / "uv"
+    fake_uv.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_uv.chmod(0o755)
+
+    commands: list[list[str]] = []
+
+    def fake_run(cmd, env=None, cwd=None, text=True, capture_output=True):
+        commands.append(list(cmd))
+        if cmd[:2] == [str(fake_uv), "venv"]:
+            (venv_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (venv_dir / "bin" / "python").write_text("", encoding="utf-8")
+        elif cmd[:3] == [str(fake_uv), "pip", "install"]:
+            (venv_dir / "bin" / "uv").write_text("", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(launch, "VENV_DIR", venv_dir)
+    monkeypatch.setattr(launch, "_find_uv", lambda: fake_uv)
+    monkeypatch.setattr(launch.subprocess, "run", fake_run)
+
+    py_bin, uv_bin = launch.ensure_venv()
+    assert py_bin == venv_dir / "bin" / "python"
+    assert uv_bin == venv_dir / "bin" / "uv"
+    assert commands[0] == [
+        str(fake_uv),
+        "venv",
+        "--clear",
+        "--seed",
+        "--python",
+        "3.12",
+        str(venv_dir),
+    ]
+    assert commands[1][:6] == [
+        str(fake_uv),
+        "pip",
+        "install",
+        "--python",
+        str(venv_dir / "bin" / "python"),
+        "--no-cache",
+    ]
+
+    # Second call should reuse the stamped venv without invoking uv again.
+    commands.clear()
+    py_bin2, uv_bin2 = launch.ensure_venv()
+    assert py_bin2 == py_bin
+    assert uv_bin2 == uv_bin
+    assert commands == []
+
+
+def test_ensure_venv_fallback_without_uv_and_error_reporting(monkeypatch, tmp_path, capsys):
+    from colab import launch
+
+    venv_dir = tmp_path / "webui-venv-fallback"
+    commands: list[list[str]] = []
+
+    def fake_run(cmd, env=None, cwd=None, text=True, capture_output=True):
+        commands.append(list(cmd))
+        if cmd[:3] == [sys.executable, "-m", "venv"]:
+            (venv_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (venv_dir / "bin" / "python").write_text("", encoding="utf-8")
+            (venv_dir / "bin" / "pip").write_text("", encoding="utf-8")
+        elif cmd[:2] == [str(venv_dir / "bin" / "pip"), "install"]:
+            (venv_dir / "bin" / "uv").write_text("", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(launch, "VENV_DIR", venv_dir)
+    monkeypatch.setattr(launch, "_ensure_uv_bootstrap", lambda: None)
+    monkeypatch.setattr(launch.subprocess, "run", fake_run)
+
+    py_bin, uv_bin = launch.ensure_venv()
+    assert py_bin == venv_dir / "bin" / "python"
+    assert uv_bin == venv_dir / "bin" / "uv"
+    assert any(cmd[:3] == [sys.executable, "-m", "venv"] for cmd in commands)
+    assert any(cmd[0] == str(venv_dir / "bin" / "pip") for cmd in commands)
+
+    # Verify _run_checked prints stderr on failure.
+    monkeypatch.setattr(
+        launch.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "ensurepip missing"),
+    )
+    try:
+        launch._run_checked(["false"], label="test-cmd")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("Expected CalledProcessError")
+    captured = capsys.readouterr()
+    assert "ensurepip missing" in captured.err
