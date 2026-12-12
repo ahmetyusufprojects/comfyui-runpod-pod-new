@@ -25,7 +25,8 @@ def handle_main_get(self, runtime):
         return
     if parsed.path in ('/', '/index.html'):
         query = runtime.urllib.parse.parse_qs(parsed.query or '')
-        if runtime.RUNPOD_MODE and query.get('ui') != ['legacy']:
+        ui_mode = (query.get('ui') or [''])[0].strip().lower()
+        if runtime.RUNPOD_MODE and ui_mode == 'beta':
             self._serve_react_preview(parsed)
         else:
             with open(runtime.os.path.join(runtime.BASE_DIR, 'index.html'), 'rb') as f:
