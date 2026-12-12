@@ -258,6 +258,10 @@ def _system_settings_write(settings):
             old.unlink()
         except OSError:
             pass
+    if not getattr(_ctx, "_bootstrapping", False):
+        checkpoint_fn = getattr(_ctx, "checkpoint", None)
+        if callable(checkpoint_fn):
+            checkpoint_fn()
 
 
 def _hf_link(file):

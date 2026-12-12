@@ -670,3 +670,404 @@ def test_server_colab_proxy_origin_forwarded_proto_and_cookies(monkeypatch):
     local_http, _ = _make_handler(8189, {"Host": "127.0.0.1:8189"})
     assert "; Secure" not in local_http._oturum_cerezi("tok")[0][1]
     assert "; Secure" not in local_http._cerez_sil()[0][1]
+
+
+def test_volume_backups_crud_and_security(monkeypatch, tmp_path):
+    import volume_backups
+
+    mount = tmp_path / "drive" / "MyDrive" / "MoodyWebUI"
+    mount.mkdir(parents=True)
+    fake_pod = SimpleNamespace(validate_mount=lambda: Path("/"))
+    monkeypatch.setitem(sys.modules, "pod_setup", fake_pod)
+    monkeypatch.setenv("POD_VOLUME_MOUNT", str(mount))
+    monkeypatch.setenv("POD_BACKUP_PREFIX", "backups")
+    monkeypatch.setenv("POD_VOLUME_LABEL", "Google Drive")
+
+    disabled = volume_backups.status()
+    assert disabled["enabled"] is False
+    assert disabled["label"] == "Google Drive"
+    assert disabled["path"] == ""
+    assert disabled["error"]
+
+    try:
+        volume_backups.list_backups()
+    except volume_backups.VolumeBackupError:
+        pass
+    else:
+        raise AssertionError("Expected VolumeBackupError when volume is unmounted")
+
+    fake_pod.validate_mount = lambda: mount
+    enabled = volume_backups.status()
+    assert enabled == {
+        "enabled": True,
+        "label": "Google Drive",
+        "path": str(mount / "backups"),
+        "error": "",
+    }
+    assert volume_backups.list_backups() == {"backups": [], "truncated": False}
+
+    src = tmp_path / "local-backup.wuis.gpg"
+    payload = b"encrypted-gpg-payload-bytes"
+    src.write_bytes(payload)
+    uploaded = volume_backups.upload_file(
+        src, "Benim Yedeğim", metadata={"has_media": False}
+    )
+    backup_id = uploaded["id"]
+    assert volume_backups.is_backup_id(backup_id) is True
+    assert uploaded["size"] == len(payload)
+    assert (mount / "backups" / backup_id).is_file()
+    assert (mount / "backups" / f"{backup_id}.meta.json").is_file()
+    assert not any(p.name.startswith(".tmp-") for p in (mount / "backups").iterdir())
+
+    listed = volume_backups.list_backups()
+    assert len(listed["backups"]) == 1
+    entry = listed["backups"][0]
+    assert entry["id"] == backup_id
+    assert entry["size"] == len(payload)
+    assert entry["has_media"] is False
+    assert entry["created_at"]
+
+    head = volume_backups.head_backup(backup_id)
+    assert head["id"] == backup_id
+    assert head["size"] == len(payload)
+
+    obj = volume_backups.get_object(backup_id)
+    try:
+        assert obj["ContentLength"] == len(payload)
+        assert obj["Body"].read() == payload
+    finally:
+        obj["Body"].close()
+
+    dest = tmp_path / "downloaded.wuis.gpg"
+    assert volume_backups.download_file(backup_id, dest) == len(payload)
+    assert dest.read_bytes() == payload
+
+    for bad_id in (
+        "../evil.wuis.gpg",
+        "sub/evil.wuis.gpg",
+        "sub\\evil.wuis.gpg",
+        ".hidden.wuis.gpg",
+        "plain.txt",
+        "",
+        None,
+    ):
+        assert volume_backups.is_backup_id(bad_id) is False
+        try:
+            volume_backups.head_backup(bad_id)  # type: ignore[arg-type]
+        except volume_backups.VolumeBackupError:
+            pass
+        else:
+            raise AssertionError(f"Expected VolumeBackupError for {bad_id!r}")
+
+    monkeypatch.setenv("POD_BACKUP_PREFIX", "../escape")
+    bad_status = volume_backups.status()
+    assert bad_status["enabled"] is False
+    monkeypatch.setenv("POD_BACKUP_PREFIX", "backups")
+
+    volume_backups.delete_backup(backup_id)
+    assert volume_backups.list_backups()["backups"] == []
+    assert not (mount / "backups" / f"{backup_id}.meta.json").exists()
+
+
+def test_storage_status_reports_volume_and_flex_flags(monkeypatch, tmp_path):
+    storage, ctx = _load_storage(monkeypatch, tmp_path)
+    mount = tmp_path / "drive" / "MyDrive" / "MoodyWebUI"
+    mount.mkdir(parents=True)
+
+    monkeypatch.setenv("POD_VOLUME_MOUNT", str(mount))
+    monkeypatch.setenv("POD_VOLUME_LABEL", "Google Drive")
+    monkeypatch.setenv("POD_BACKUP_PREFIX", "backups")
+    monkeypatch.setenv("POD_FLEX_PREFIX", "flex")
+    monkeypatch.delenv("POD_FLEX_ENCRYPTION_KEY", raising=False)
+
+    ctx.validate_mount = lambda: Path("/")
+    ctx._storage_mode = "ephemeral"
+    ctx._flex = None
+    unmounted = storage.storage_status()
+    assert unmounted == {
+        "storage_mode": "ephemeral",
+        "storage_persistent": False,
+        "volume_attached": False,
+        "volume_label": "Google Drive",
+        "backup_dir_available": False,
+        "backup_dir": "",
+        "flex_configured": False,
+        "flex_key_missing": False,
+    }
+
+    ctx.validate_mount = lambda: mount.resolve()
+    unkeyed = storage.storage_status()
+    assert unkeyed == {
+        "storage_mode": "ephemeral",
+        "storage_persistent": False,
+        "volume_attached": True,
+        "volume_label": "Google Drive",
+        "backup_dir_available": True,
+        "backup_dir": str((mount / "backups").resolve()),
+        "flex_configured": False,
+        "flex_key_missing": True,
+    }
+
+    monkeypatch.setenv("POD_FLEX_ENCRYPTION_KEY", "secret-key")
+    ctx._storage_mode = "persistent"
+    ctx._flex = object()
+    keyed = storage.storage_status()
+    assert keyed == {
+        "storage_mode": "persistent",
+        "storage_persistent": True,
+        "volume_attached": True,
+        "volume_label": "Google Drive",
+        "backup_dir_available": True,
+        "backup_dir": str((mount / "backups").resolve()),
+        "flex_configured": True,
+        "flex_key_missing": False,
+    }
+
+
+def test_settings_write_triggers_checkpoint_outside_bootstrap(monkeypatch, tmp_path):
+    import re as _re
+
+    checkpoints: list[str] = []
+    settings_path = tmp_path / "user-data" / "system-settings.json"
+    ctx = SimpleNamespace(
+        json=json,
+        hashlib=__import__("hashlib"),
+        time=__import__("time"),
+        os=os,
+        re=_re,
+        _system_settings_path=settings_path,
+        _bootstrapping=False,
+        checkpoint=lambda: checkpoints.append("called"),
+    )
+    ctx._system_settings_versions = lambda: []
+    monkeypatch.setitem(sys.modules, "pod_setup", ctx)
+    sys.modules.pop("pod_setup_modules.settings", None)
+    settings_mod = importlib.import_module("pod_setup_modules.settings")
+    ctx._system_settings_versions = settings_mod._system_settings_versions
+
+    ctx._bootstrapping = True
+    settings_mod._system_settings_write({"schema": 1, "auto_download": False})
+    assert checkpoints == []
+
+    ctx._bootstrapping = False
+    settings_mod._system_settings_write({"schema": 1, "auto_download": True})
+    assert checkpoints == ["called"]
+
+
+def test_volume_backups_and_flex_checkpoint_routes(monkeypatch, tmp_path):
+    import io
+    import shutil as _shutil
+    import tempfile
+    import urllib.parse
+    import volume_backups
+    from api.legacy_setup_routes import handle_setup_get, handle_setup_post
+
+    mount = tmp_path / "drive" / "MyDrive" / "MoodyWebUI"
+    mount.mkdir(parents=True)
+    data_root = tmp_path / "user-data"
+    data_root.mkdir(parents=True)
+    fake_pod = SimpleNamespace(
+        validate_mount=lambda: mount.resolve(),
+        is_ready=lambda: True,
+        _lock=threading.Lock(),
+        _active=None,
+        _queue=[],
+        _flex=None,
+        _system_settings_path=data_root / "system-settings.json",
+        storage_status=lambda: {"storage_mode": "ephemeral", "storage_persistent": False},
+        checkpoint=lambda: checkpoint_calls.append("checkpoint"),
+        refresh_data_lock=lambda: None,
+        refresh_after_system_import=lambda: {"model_count": 2, "lora_count": 1, "queued_after_restore": 0},
+    )
+    checkpoint_calls: list[str] = []
+    monkeypatch.setitem(sys.modules, "pod_setup", fake_pod)
+    monkeypatch.setenv("POD_VOLUME_MOUNT", str(mount))
+    monkeypatch.setenv("POD_BACKUP_PREFIX", "backups")
+    monkeypatch.setenv("POD_VOLUME_LABEL", "Google Drive")
+
+    import contextlib
+
+    progress_store: dict[str, dict] = {}
+    import_calls: list[dict] = []
+
+    @contextlib.contextmanager
+    def fake_prepare_backup(password, medya_haric=False):
+        p = tmp_path / "staged-export.wuis.gpg"
+        p.write_bytes(f"enc:{password}:{medya_haric}".encode("utf-8"))
+        yield str(p)
+
+    def fake_start_job(token, worker, complete_stage):
+        res = worker()
+        progress_store[token] = {"status": "complete", "stage": complete_stage, "result": res, "error": ""}
+        return True
+
+    def fake_import(path, parola, d_root, s_path, ilerleme=None):
+        if parola != "correct-pass":
+            raise RuntimeError("Parola yanlış")
+        if ilerleme:
+            ilerleme({"durum": "sisteme_yerlestiriliyor"})
+        import_calls.append({"bytes": Path(path).read_bytes(), "data_root": d_root})
+        return {"kullanici_sayisi": 1}
+
+    runtime = SimpleNamespace(
+        os=os,
+        json=json,
+        shutil=_shutil,
+        tempfile=tempfile,
+        uuid=__import__("uuid"),
+        urllib=urllib,
+        DATA_ROOT=str(data_root),
+        volume_backups=volume_backups,
+        pod_setup=fake_pod,
+        kasa=SimpleNamespace(
+            KasaHatasi=RuntimeError,
+            hepsini_kapat=lambda: {"user": True},
+            sistem_yedegi_ice_aktar=fake_import,
+        ),
+        _sistem_yedegi_hazirla=fake_prepare_backup,
+        _backup_progress_set=lambda tok, **kw: progress_store.setdefault(tok, {}).update(kw),
+        _backup_upload_path=lambda tok: str(tmp_path / f"up-{tok}") if tok else None,
+        _r2_progress_callback=lambda tok, stg, tot: (lambda _amt: None),
+        _r2_start_job=fake_start_job,
+        _system_backup_lock=threading.Lock(),
+        _isler_kilit=threading.Lock(),
+        _kuyruk_calismasi=False,
+        _ceviri_calismasi=False,
+        _kuyruk=[],
+        _ceviri_kuyrugu=[],
+        _http_yazma_kosulu=threading.Condition(),
+        _http_yazma_istekleri=set(),
+        _kapatma_istegi=threading.Event(),
+    )
+
+    class RouteHandler:
+        def __init__(self, body: bytes = b"", headers: dict[str, str] | None = None):
+            self.headers = headers or {}
+            self.rfile = io.BytesIO(body)
+            self.wfile = io.BytesIO()
+            self.status_code = 0
+            self.resp_headers: list[tuple[str, str]] = []
+            self.sent_body = b""
+            self.allow_origin = True
+            self.allow_auth = True
+
+        def _origin_kontrol(self):
+            if not self.allow_origin:
+                self._send(403, '{"hata":"origin hatasi"}')
+                return False
+            return True
+
+        def _setup_yetkili(self):
+            if not self.allow_auth:
+                self._send(401, '{"hata":"giris gerekli"}')
+                return False
+            return True
+
+        def _json_oku(self):
+            return json.loads(self.rfile.read().decode("utf-8") or "{}")
+
+        def _send(self, code, body, ctype="application/json", ek_baslik=None):
+            self.status_code = code
+            self.sent_body = body.encode("utf-8") if isinstance(body, str) else body
+
+        def send_response(self, code):
+            self.status_code = code
+
+        def send_header(self, k, v):
+            self.resp_headers.append((k, v))
+
+        def end_headers(self):
+            pass
+
+    # 1. Create backup without media (include_media=False)
+    h_create = RouteHandler(
+        json.dumps({"name": "Colab Test", "include_media": False}).encode("utf-8"),
+        headers={"X-Backup-Password": "correct-pass"},
+    )
+    handle_setup_post(h_create, urllib.parse.urlsplit("/api/volume-backups/create"), runtime)
+    assert h_create.status_code == 202
+    job_id = json.loads(h_create.sent_body)["job_id"]
+    created_id = progress_store[job_id]["result"]["id"]
+
+    # 2. List backups via GET /api/volume-backups
+    h_list = RouteHandler()
+    handle_setup_get(h_list, urllib.parse.urlsplit("/api/volume-backups"), runtime)
+    assert h_list.status_code == 200
+    list_payload = json.loads(h_list.sent_body)
+    assert list_payload["enabled"] is True
+    assert list_payload["label"] == "Google Drive"
+    assert len(list_payload["backups"]) == 1
+    assert list_payload["backups"][0]["id"] == created_id
+    assert list_payload["backups"][0]["has_media"] is False
+
+    # 3. Download backup
+    h_dl = RouteHandler()
+    handle_setup_get(h_dl, urllib.parse.urlsplit(f"/api/volume-backups/download?id={created_id}"), runtime)
+    assert h_dl.status_code == 200
+    assert h_dl.wfile.getvalue() == b"enc:correct-pass:True"
+
+    # 4. Restore backup (triggers checkpoint)
+    h_restore = RouteHandler(
+        json.dumps({"id": created_id}).encode("utf-8"),
+        headers={"X-Backup-Password": "correct-pass"},
+    )
+    handle_setup_post(h_restore, urllib.parse.urlsplit("/api/volume-backups/restore"), runtime)
+    assert h_restore.status_code == 200
+    restore_payload = json.loads(h_restore.sent_body)
+    assert restore_payload["model_sayisi"] == 2
+    assert restore_payload["lora_sayisi"] == 1
+    assert import_calls[0]["bytes"] == b"enc:correct-pass:True"
+    assert checkpoint_calls == ["checkpoint"]
+
+    # 5. Flex checkpoint route: 409 when inactive, 200 when active
+    h_flex_off = RouteHandler(b"{}")
+    handle_setup_post(h_flex_off, urllib.parse.urlsplit("/api/flex-checkpoint"), runtime)
+    assert h_flex_off.status_code == 409
+
+    fake_pod._flex = object()
+    fake_pod.storage_status = lambda: {"storage_mode": "persistent", "storage_persistent": True}
+    h_flex_on = RouteHandler(b"{}")
+    handle_setup_post(h_flex_on, urllib.parse.urlsplit("/api/flex-checkpoint"), runtime)
+    assert h_flex_on.status_code == 200
+    assert json.loads(h_flex_on.sent_body)["synced"] is True
+    assert len(checkpoint_calls) == 2
+
+    # 6. Delete backup and path traversal / auth checks
+    h_bad_del = RouteHandler(json.dumps({"id": "../evil.wuis.gpg"}).encode("utf-8"))
+    handle_setup_post(h_bad_del, urllib.parse.urlsplit("/api/volume-backups/delete"), runtime)
+    assert h_bad_del.status_code == 400
+
+    h_del = RouteHandler(json.dumps({"id": created_id}).encode("utf-8"))
+    handle_setup_post(h_del, urllib.parse.urlsplit("/api/volume-backups/delete"), runtime)
+    assert h_del.status_code == 200
+    assert volume_backups.list_backups()["backups"] == []
+
+    h_forbidden = RouteHandler(b"{}")
+    h_forbidden.allow_origin = False
+    handle_setup_post(h_forbidden, urllib.parse.urlsplit("/api/volume-backups/create"), runtime)
+    assert h_forbidden.status_code == 403
+
+
+def test_colab_launch_backup_env_and_existing_flex_notice(tmp_path, capsys):
+    from colab import launch
+
+    env = launch.build_server_env(
+        uv_bin=tmp_path / "uv",
+        allowed_origins="proxy-8189.colab.googleusercontent.com",
+        base_env={"POD_VOLUME_MOUNT": str(tmp_path / "drive")},
+    )
+    assert env["POD_BACKUP_PREFIX"] == "backups"
+    assert env["POD_VOLUME_LABEL"] == "Google Drive"
+
+    flex_dir = tmp_path / "drive" / "flex"
+    flex_dir.mkdir(parents=True)
+    (flex_dir / "12345-abcdef.tar.gpg").write_bytes(b"snapshot")
+    res_env = {
+        "COLAB_NONINTERACTIVE": "1",
+        "POD_VOLUME_MOUNT": str(tmp_path / "drive"),
+        "POD_FLEX_PREFIX": "flex",
+    }
+    launch.resolve_secrets(res_env)
+    out = capsys.readouterr().out
+    assert "mevcut şifreli Flex yedekleri bulundu" in out
+

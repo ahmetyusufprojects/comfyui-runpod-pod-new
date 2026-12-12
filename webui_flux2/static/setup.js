@@ -6,6 +6,7 @@ let passwordlessInstaller = false;
 let systemSettingsLoaded = false, systemSettingsData = null;
 let backupUploadToken = null, backupUploadKey = null;
 let selectedR2Backup = null, r2ListBusy = false, r2UploadToken = null, r2UploadKey = null;
+let selectedVolumeBackup = null, volumeListBusy = false, volumeEnabledState = false;
 
 async function api(path, options={}) {
   const response = await fetch(path, {cache:'no-store', credentials:'same-origin', ...options});
@@ -89,7 +90,7 @@ function switchView(id) {
   document.querySelectorAll('.setup-tabs button').forEach(button=>
     button.classList.toggle('active',button.dataset.view===id));
   if(id==='settingsView') loadSystemSettings();
-  if(id==='backupsView') loadR2Backups();
+  if(id==='backupsView'){ loadVolumeBackups(); loadR2Backups(); }
 }
 function switchSettingsPane(id) {
   document.querySelectorAll('.settings-pane').forEach(pane=>pane.hidden=pane.id!==id);
@@ -171,6 +172,103 @@ function formatDate(value){
   const date=new Date(value);
   return Number.isNaN(date.getTime())?'Tarih bilinmiyor':date.toLocaleString('tr-TR');
 }
+async function loadVolumeBackups(){
+  if(volumeListBusy||!$('volumeBackupSection'))return;
+  volumeListBusy=true;
+  const section=$('volumeBackupSection'), root=$('volumeBackupList');
+  try{
+    const state=await api('/api/volume-backups');
+    volumeEnabledState=Boolean(state.enabled);
+    section.hidden=!volumeEnabledState;
+    if(!volumeEnabledState)return;
+    const label=state.label||'Volume';
+    $('volumeBackupHeading').textContent=`${label} Yedekleri`;
+    $('volumeBackupPath').textContent=state.path?`Konum: ${state.path}`:'';
+    $('volumeCreateSubmit').textContent=`${label} üzerine kaydet`;
+    root.replaceChildren();
+    if(state.error){const err=document.createElement('p');err.className='error';err.textContent=state.error;root.append(err);return;}
+    const items=state.backups||[];
+    if(!items.length){const empty=document.createElement('p');empty.className='muted empty-state';empty.textContent='Henüz kayıtlı yedek yok.';root.append(empty);return;}
+    for(const item of items){
+      const row=document.createElement('article');row.className='backup-row';
+      const info=document.createElement('div');info.className='backup-row-info';
+      const title=document.createElement('h3');title.textContent=item.name||'Sistem yedeği';
+      const meta=document.createElement('p');
+      const mediaText=item.has_media===false?'medyasız':item.has_media===true?'medya dahil':'şifreli';
+      meta.textContent=`${formatDate(item.created_at||item.modified)} · ${prettySize(item.size)} · ${mediaText}`;
+      const id=document.createElement('code');id.textContent=item.id;
+      info.append(title,meta,id);
+      const actions=document.createElement('div');actions.className='backup-actions';
+      const download=document.createElement('a');download.className='button-link quiet';download.textContent='İndir';
+      download.href='/api/volume-backups/download?id='+encodeURIComponent(item.id);download.setAttribute('download','webui-system-'+item.id);
+      const restore=document.createElement('button');restore.type='button';restore.textContent='Geri Yükle';
+      restore.addEventListener('click',()=>{
+        selectedVolumeBackup=item;$('volumeRestorePanel').hidden=false;
+        $('volumeRestoreTitle').textContent=`${item.name||'Sistem yedeği'} · geri yükle`;
+        $('volumeRestoreStatus').hidden=true;$('volumeRestoreProgress').hidden=true;$('volumeRestorePassword').value='';
+      });
+      const remove=document.createElement('button');remove.type='button';remove.textContent='Sil';remove.className='danger-button';
+      remove.addEventListener('click',async()=>{
+        if(!window.confirm(`“${item.name||'Sistem yedeği'}” yedeğini kalıcı olarak silmek istiyor musun?`))return;
+        remove.disabled=true;
+        try{await api('/api/volume-backups/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:item.id})});await loadVolumeBackups();}
+        catch(error){showError(error.message);remove.disabled=false;}
+      });
+      actions.append(download,restore,remove);row.append(info,actions);root.append(row);
+    }
+  }catch(_){section.hidden=true;volumeEnabledState=false;}
+  finally{volumeListBusy=false;}
+}
+$('volumeRefresh')?.addEventListener('click',loadVolumeBackups);
+$('volumeRestoreClose')?.addEventListener('click',()=>{$('volumeRestorePanel').hidden=true;selectedVolumeBackup=null;});
+$('volumeCreateForm')?.addEventListener('submit',async event=>{
+  event.preventDefault();
+  const form=event.currentTarget,button=form.querySelector('button[type="submit"]');
+  const status=$('volumeCreateStatus'),progress=$('volumeCreateProgress'),password=$('volumeCreatePassword').value;
+  if(!password)return;
+  if(!window.confirm('Yedek hazırlanırken açık kasalar mühürlenir. Şifreli sistem kopyası kaydedilsin mi?'))return;
+  button.disabled=true;setSubmitting(form,true);status.hidden=false;status.textContent='Tüm kayıtlar bir araya getiriliyor…';progress.hidden=false;progress.removeAttribute('value');
+  try{
+    const started=await api('/api/volume-backups/create',{method:'POST',headers:{'Content-Type':'application/json','X-Backup-Password':password},
+      body:JSON.stringify({name:$('volumeCreateName').value.trim(),include_media:$('volumeIncludeMedia').checked})});
+    const done=await pollR2Job(started.job_id,status,progress);
+    status.textContent=`${status.textContent} · ${prettySize(done.result?.size||0)}`;
+    progress.value=100;$('volumeCreatePassword').value='';await loadVolumeBackups();
+  }catch(error){status.textContent='Yedek oluşturulamadı: '+error.message;}
+  finally{button.disabled=false;setSubmitting(form,false);}
+});
+$('volumeRestoreForm')?.addEventListener('submit',async event=>{
+  event.preventDefault();
+  const form=event.currentTarget,item=selectedVolumeBackup,password=$('volumeRestorePassword').value;
+  if(!item||!password)return;
+  if(!window.confirm('Bu işlem mevcut tüm kullanıcıları, kasaları ve genel ayarları seçilen yedekteki kayıtlarla değiştirecek. Devam edilsin mi?'))return;
+  const button=form.querySelector('button[type="submit"]'),status=$('volumeRestoreStatus'),progress=$('volumeRestoreProgress');
+  button.disabled=true;setSubmitting(form,true);status.hidden=false;progress.hidden=false;progress.removeAttribute('value');
+  const token=(window.crypto?.randomUUID?.()||`${Date.now()}-${Math.random()}`).replace(/[^a-f0-9]/gi,'').toLowerCase().padEnd(32,'0').slice(0,32);
+  try{
+    status.textContent='Yedek doğrulanıyor ve geri yükleniyor…';
+    const pending=api('/api/volume-backups/restore',{method:'POST',headers:{'Content-Type':'application/json','X-Backup-Password':password},body:JSON.stringify({id:item.id,token})});
+    let finished=false;pending.then(()=>{finished=true;},()=>{finished=true;});
+    while(!finished){
+      try{const state=await api('/api/backup-progress?token='+encodeURIComponent(token));updateBackupRestoreProgress(state,status,progress);}
+      catch{}
+      await new Promise(resolve=>setTimeout(resolve,850));
+    }
+    const result=await pending;
+    $('volumeRestorePassword').value='';progress.value=100;
+    const queued=Number(result.kurulum_sirasina_eklenen||0);
+    status.textContent=`Geri yüklendi · ${result.kullanici_sayisi||0} kullanıcı, ${result.lora_sayisi||0} LoRA.`+
+      (queued?` ${queued} eksik kurulum işi sıraya alındı.`:' Model ve kurulum kayıtları korundu.')+' Yedekteki hesapla yeniden giriş yap.';
+  }catch(error){status.textContent=error.message;}
+  finally{button.disabled=false;setSubmitting(form,false);}
+});
+$('flexCheckpointBtn')?.addEventListener('click',async()=>{
+  const btn=$('flexCheckpointBtn'), status=$('flexCheckpointStatus');
+  btn.disabled=true; status.textContent='Eşitleniyor…';
+  try{const res=await api('/api/flex-checkpoint',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});status.textContent=res.mesaj||'Flex yedeği güncellendi.';}
+  catch(error){status.textContent=error.message;}
+  finally{btn.disabled=false;}
+});
 async function loadR2Backups(){
   if(r2ListBusy)return;
   r2ListBusy=true;
@@ -179,6 +277,12 @@ async function loadR2Backups(){
   try{
     const state=await api('/api/r2-backups');
     if(!state.connected){
+      if(volumeEnabledState && !state.configured){
+        badge.textContent='R2 yapılandırılmamış (isteğe bağlı)';
+        const note=document.createElement('p');note.className='muted';
+        note.textContent='Bağlı volume yedeklemesi etkin olduğu için R2 isteğe bağlıdır.';
+        root.append(note);return;
+      }
       badge.textContent=state.error||'R2 deposuna bağlanılamadı.';badge.classList.add('bad');
       const note=document.createElement('p');note.className='muted';
       note.textContent=state.configured?'Secret değerlerini ve Cloudflare R2 bağlantısını kontrol edin.':'RunPod şablonunda R2 erişim Secret’ları yapılandırılmamış.';
@@ -561,17 +665,22 @@ async function refresh() {
     const readiness=await api('/api/setup-state');
     $('connection').textContent=readiness.hazir?'Bağlı · kurulum hazır':'Bağlı · hazırlanıyor';
     const storage=$('storageMode');
+    const volLabel=readiness.volume_label||'Volume';
     if(storage){
-      const storageKnown=['ephemeral','persistent'].includes(readiness.storage_mode);
+      const storageKnown=['ephemeral','persistent'].includes(readiness.storage_mode)||Boolean(readiness.volume_attached);
       storage.hidden=!storageKnown;
-      storage.textContent=readiness.storage_persistent?'Kalıcı volume bağlı':'Volume yok · geçici disk';
-      storage.title=readiness.storage_persistent?'Genel ayarlar ve doğrulanmış kasa kopyaları volume üzerinde saklanır.':'Pod durdurulur, yeniden başlatılır veya silinirse kullanıcı verileri ve ayarlar kaybolur.';
+      storage.textContent=readiness.storage_persistent?'Kalıcı volume bağlı':readiness.volume_attached?`${volLabel} bağlı · Yedek deposu hazır`:'Volume yok · geçici disk';
+      storage.title=readiness.storage_persistent?'Genel ayarlar ve doğrulanmış kasa kopyaları volume üzerinde saklanır.':readiness.volume_attached?`${volLabel} bağlı; Yedekler sekmesinden şifreli sistem yedeği alabilirsiniz.`:'Pod durdurulur, yeniden başlatılır veya silinirse kullanıcı verileri ve ayarlar kaybolur.';
     }
+    const flexSection=$('flexCheckpointSection');
+    if(flexSection) flexSection.hidden=!(readiness.storage_persistent||readiness.flex_configured);
     const storageExplanation=$('storageExplanation');
     if(storageExplanation){
       storageExplanation.textContent=readiness.storage_persistent
         ?'Modeller ve kurulum dosyaları geçici Pod diskinde hazırlanır. Genel ayarlar ve doğrulanmış kasa yedekleri bağlı volume üzerinde saklanır.'
-        :'Volume bağlı değil. Modeller, ayarlar, hesap ve kullanıcı verileri geçici diskte tutulur; Pod durdurulur, yeniden başlatılır veya silinirse silinir.';
+        :readiness.volume_attached
+          ?`${volLabel} bağlı; Yedekler sekmesinden şifreli yedek kaydedebilirsiniz. Şifreli Flex kalıcılığı için Flex anahtarı gerekir.`
+          :'Volume bağlı değil. Modeller, ayarlar, hesap ve kullanıcı verileri geçici diskte tutulur; Pod durdurulur, yeniden başlatılır veya silinirse silinir.';
     }
     const noPassword=readiness.parolasiz===true;
     if(noPassword!==passwordlessInstaller){passwordlessInstaller=noPassword;currentUser=null;}

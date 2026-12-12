@@ -216,4 +216,53 @@ describe("React kurucu alanı", () => {
     expect(importedTokens[1]).not.toBe(fileToken);
     expect(window.localStorage.getItem(`webui-react-backup-upload:${file.name}:${file.size}:${file.lastModified}`)).toBe(fileToken);
   });
+
+  it("Google Drive bağlıyken yedek panelini ve durum başlığını gösterir, R2 hatasını gizler", async () => {
+    const api = fakeApi();
+    api.get = vi.fn(async (path: string) => {
+      if (path === "/api/setup-state") return {
+        hazir: true,
+        parolasiz: true,
+        storage_persistent: false,
+        volume_attached: true,
+        volume_label: "Google Drive",
+        flex_configured: false,
+      };
+      if (path === "/api/pod-kurulum") return { gruplar: [] };
+      if (path === "/api/volume-backups") return {
+        enabled: true,
+        label: "Google Drive",
+        path: "/content/drive/MyDrive/MoodyWebUI/backups",
+        error: "",
+        backups: [{ id: "20260101T000000Z_0123456789abcdef0123456789abcdef_drive.wuis.gpg", name: "Drive Yedeği", size: 2048, created_at: "2026-01-01T00:00:00+00:00", has_media: false }],
+      };
+      if (path === "/api/r2-backups") return {
+        configured: false,
+        connected: false,
+        backups: [],
+        error: "RunPod Secret ayarları eksik: R2_ACCOUNT_ID",
+      };
+      return {};
+    }) as unknown as InstallerApi["get"];
+
+    render(<InstallerWorkspace api={api}/>);
+    expect(await screen.findByText("Google Drive bağlı · Yedek deposu hazır")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Yedekler" }));
+    expect(await screen.findByRole("heading", { name: "Google Drive Yedekleri" })).toBeInTheDocument();
+    expect(screen.getByText("Drive Yedeği")).toBeInTheDocument();
+    expect(screen.queryByText(/RunPod Secret ayarları eksik/)).not.toBeInTheDocument();
+    expect(screen.getByText(/Cloudflare R2 yedekleri \(isteğe bağlı/)).toBeInTheDocument();
+  });
+
+  it("hazır değilken hata bilgisini kurulum hazırlanıyor yerine gösterir", async () => {
+    const api = fakeApi();
+    api.get = vi.fn(async (path: string) => {
+      if (path === "/api/setup-state") return { hazir: false, hata: "Google Drive bağlı değil", parolasiz: true };
+      return {};
+    }) as unknown as InstallerApi["get"];
+
+    render(<InstallerWorkspace api={api}/>);
+    expect(await screen.findByRole("heading", { name: "Kurulum hazırlığı tamamlanamadı" })).toBeInTheDocument();
+    expect(screen.getByText("Google Drive bağlı değil")).toBeInTheDocument();
+  });
 });

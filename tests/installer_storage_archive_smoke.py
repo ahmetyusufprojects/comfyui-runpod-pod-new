@@ -90,8 +90,12 @@ def check_volume_optional_first_run():
 
             no_volume_account = EmptyAccounts(user_data / "kullanicilar.json")
             pod_setup.prepare_data(str(user_data), no_volume_account)
-            assert pod_setup.storage_status() == {
-                "storage_mode": "ephemeral", "storage_persistent": False}
+            status_no_vol = pod_setup.storage_status()
+            assert status_no_vol["storage_mode"] == "ephemeral"
+            assert status_no_vol["storage_persistent"] is False
+            assert status_no_vol["volume_attached"] is False
+            assert status_no_vol["backup_dir_available"] is False
+            assert status_no_vol["flex_configured"] is False
             assert pod_setup.is_ready()
             assert not Path(no_volume_account.dosya).exists()
             assert pod_setup._flex is None
@@ -108,8 +112,13 @@ def check_volume_optional_first_run():
             pod_setup._storage_mode = "unknown"
             mounted_account = EmptyAccounts(user_data / "kullanicilar.json")
             pod_setup.prepare_data(str(user_data), mounted_account)
-            assert pod_setup.storage_status() == {
-                "storage_mode": "ephemeral", "storage_persistent": False}
+            status_unkeyed = pod_setup.storage_status()
+            assert status_unkeyed["storage_mode"] == "ephemeral"
+            assert status_unkeyed["storage_persistent"] is False
+            assert status_unkeyed["volume_attached"] is True
+            assert status_unkeyed["backup_dir_available"] is True
+            assert status_unkeyed["flex_configured"] is False
+            assert status_unkeyed["flex_key_missing"] is True
             assert not Path(mounted_account.dosya).exists()
             assert pod_setup._flex is None
             assert pod_setup._system_settings_path == user_data / "system-settings.json"
@@ -123,8 +132,13 @@ def check_volume_optional_first_run():
             pod_setup._storage_mode = "unknown"
             encrypted_account = EmptyAccounts(user_data / "kullanicilar.json")
             pod_setup.prepare_data(str(user_data), encrypted_account)
-            assert pod_setup.storage_status() == {
-                "storage_mode": "persistent", "storage_persistent": True}
+            status_keyed = pod_setup.storage_status()
+            assert status_keyed["storage_mode"] == "persistent"
+            assert status_keyed["storage_persistent"] is True
+            assert status_keyed["volume_attached"] is True
+            assert status_keyed["backup_dir_available"] is True
+            assert status_keyed["flex_configured"] is True
+            assert status_keyed["flex_key_missing"] is False
             assert pod_setup._flex is not None
             assert pod_setup._system_settings_path == user_data / "system-settings.json"
             assert not list((volume / "gallery-webui").iterdir())

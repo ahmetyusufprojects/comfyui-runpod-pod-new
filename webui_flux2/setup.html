@@ -56,6 +56,37 @@
       </div>
 
       <div id="backupsView" hidden>
+        <section id="flexCheckpointSection" class="panel backup-hero" hidden>
+          <div><p class="eyebrow">ŞİFRELİ FLEX KALICILIĞI</p><h2>Anlık Flex eşitlemesi</h2>
+            <p class="muted">Hesaplar, kapalı kasalar ve genel ayarları bağlı alana hemen eşitler.</p></div>
+          <div class="actions"><button id="flexCheckpointBtn" type="button">Şimdi Flex'e Eşitle</button><span id="flexCheckpointStatus" class="muted" role="status"></span></div>
+        </section>
+        <section id="volumeBackupSection" class="panel backup-list-card" hidden>
+          <div class="section-title"><div><p class="eyebrow">BAĞLI DEPOLAMA</p><h2 id="volumeBackupHeading">Volume Yedekleri</h2></div><button id="volumeRefresh" class="quiet" type="button">Listeyi yenile</button></div>
+          <p id="volumeBackupPath" class="muted"></p>
+          <div class="backup-grid">
+            <form id="volumeCreateForm" class="stack-form">
+              <label>Yedek adı<input id="volumeCreateName" maxlength="80" value="webui-system" required></label>
+              <label>Yedek parolası<input id="volumeCreatePassword" type="password" autocomplete="new-password" minlength="8" required></label>
+              <label class="check-row"><input id="volumeIncludeMedia" type="checkbox" checked><span><b>Medya dosyalarını dahil et</b><small>Kapatılırsa yalnızca sohbet, promptlar, hesaplar ve genel ayarlar yedeklenir.</small></span></label>
+              <button id="volumeCreateSubmit" type="submit">Volume üzerine kaydet</button>
+              <div id="volumeCreateStatus" class="task-status" role="status" hidden></div>
+              <progress id="volumeCreateProgress" max="100" value="0" hidden></progress>
+            </form>
+            <div>
+              <div id="volumeBackupList" class="backup-list"><p class="muted">Yedek listesi yükleniyor…</p></div>
+            </div>
+          </div>
+          <section id="volumeRestorePanel" class="panel restore-panel" hidden>
+            <div class="section-title"><div><p class="eyebrow">SİSTEMİ GERİ YÜKLE</p><h2 id="volumeRestoreTitle">Yedeği geri yükle</h2></div><button id="volumeRestoreClose" type="button" class="quiet">Kapat</button></div>
+            <form id="volumeRestoreForm" class="stack-form restore-form">
+              <label>Yedek parolası<input id="volumeRestorePassword" type="password" autocomplete="current-password" minlength="8" required></label>
+              <button type="submit">Doğrula ve geri yükle</button>
+            </form>
+            <div id="volumeRestoreStatus" class="task-status" role="status" hidden></div>
+            <progress id="volumeRestoreProgress" max="100" value="0" hidden></progress>
+          </section>
+        </section>
         <section class="panel backup-hero">
           <div><p class="eyebrow">ÖZEL R2 DEPOSU</p><h2>Şifreli sistem yedekleri</h2>
             <p>Yedek; tüm kullanıcı hesaplarını, şifreli kasaları, kullanıcı kayıtlarını ve genel kurulum/model ayarlarını içerir. Modellerin kendisi ve medya dosyaları eklenmez. Yedekler özel Cloudflare R2 kovasında tutulur; bu bir RunPod volume’ü değildir ve Pod silinse de yedek orada kalır.</p></div>

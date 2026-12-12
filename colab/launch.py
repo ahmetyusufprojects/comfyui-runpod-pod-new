@@ -482,6 +482,23 @@ def resolve_secrets(environ: dict[str, str] | None = None) -> dict[str, str]:
             if secret:
                 env[name] = secret
 
+    if not env.get("POD_FLEX_ENCRYPTION_KEY"):
+        volume_mount = Path(env.get("POD_VOLUME_MOUNT", "/content/drive/MyDrive/MoodyWebUI"))
+        flex_prefix = (env.get("POD_FLEX_PREFIX") or "flex").strip() or "flex"
+        flex_dir = volume_mount / flex_prefix
+        try:
+            has_snapshots = flex_dir.is_dir() and any(
+                p.is_file() and p.name.endswith(".tar.gpg") for p in flex_dir.iterdir()
+            )
+        except OSError:
+            has_snapshots = False
+        if has_snapshots:
+            print(
+                f"[colab] Google Drive üzerinde mevcut şifreli Flex yedekleri bulundu ({flex_dir}). "
+                "Önceki hesap ve kasalarınızı geri yüklemek için aynı Flex şifreleme anahtarını girin.",
+                flush=True,
+            )
+
     if not env.get("POD_FLEX_ENCRYPTION_KEY") and _can_prompt_interactively():
         try:
             entered = getpass.getpass(
@@ -1076,7 +1093,9 @@ def build_server_env(
             "LLAMA_SERVER_PATH": f"{runtime_root}/bin/llama-server",
             "POD_MODEL_CATALOG": str(MODELS_CATALOG),
             "POD_VOLUME_MOUNT": volume_mount,
-            "POD_FLEX_PREFIX": env.get("POD_FLEX_PREFIX", "flex"),
+            "POD_FLEX_PREFIX": env.get("POD_FLEX_PREFIX") or "flex",
+            "POD_BACKUP_PREFIX": env.get("POD_BACKUP_PREFIX") or "backups",
+            "POD_VOLUME_LABEL": env.get("POD_VOLUME_LABEL") or "Google Drive",
             "GPG_HOME": f"{runtime_root}/gnupg",
             "GPG_PATH": "/usr/bin/gpg",
             "HF_HOME": f"{runtime_root}/hf-cache",
@@ -1117,6 +1136,8 @@ def main() -> int:
 
     volume_mount = Path(os.environ.get("POD_VOLUME_MOUNT", "/content/drive/MyDrive/MoodyWebUI"))
     volume_mount.mkdir(parents=True, exist_ok=True)
+    backup_prefix = (os.environ.get("POD_BACKUP_PREFIX") or "backups").strip() or "backups"
+    (volume_mount / backup_prefix).mkdir(parents=True, exist_ok=True)
 
     ensure_system_packages()
     venv_python, venv_uv = ensure_venv()

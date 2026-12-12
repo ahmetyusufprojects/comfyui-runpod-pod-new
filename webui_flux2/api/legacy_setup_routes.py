@@ -7,6 +7,100 @@ from the compatibility layer in later migration slices.
 from __future__ import annotations
 
 
+def _send_backup_stream(handler, item, object_id):
+    size = int(item.get('ContentLength', 0))
+    handler.send_response(200)
+    handler.send_header('Content-Type', 'application/octet-stream')
+    handler.send_header('Content-Length', str(size))
+    handler.send_header('Content-Disposition', 'attachment; filename="webui-system-' + object_id + '"')
+    handler.send_header('Cache-Control', 'no-store')
+    handler.end_headers()
+    body = item['Body']
+    try:
+        while True:
+            chunk = body.read(1024 * 1024)
+            if not chunk:
+                break
+            handler.wfile.write(chunk)
+    except OSError:
+        pass
+    finally:
+        body.close()
+
+
+def _execute_system_backup_import(handler, runtime, temp, parola, *, token=None, retained_upload=False):
+    length = runtime.os.path.getsize(temp)
+    try:
+        free_bytes = runtime.shutil.disk_usage(runtime.DATA_ROOT).free
+    except OSError:
+        free_bytes = 0
+    if free_bytes < length * 2 + 512 * 1024 * 1024:
+        if not retained_upload:
+            try:
+                runtime.os.remove(temp)
+            except OSError:
+                pass
+        handler._send(507, '{"hata":"Yedeği güvenle geri yüklemek için geçici diskte yeterli boş alan yok."}')
+        return
+    try:
+        if token:
+            runtime._backup_progress_set(token, status='running', stage='Parola ve yedek doğrulanıyor', bytes=0, files=0, error='')
+        if not runtime._system_backup_lock.acquire(blocking=False):
+            raise RuntimeError('Başka bir sistem yedeği işlemi sürüyor.')
+        try:
+            with runtime._isler_kilit, runtime.pod_setup._lock:
+                if runtime._kuyruk_calismasi or runtime._ceviri_calismasi or runtime._kuyruk or runtime._ceviri_kuyrugu or runtime.pod_setup._active or runtime.pod_setup._queue:
+                    raise RuntimeError('Yedeği yüklemeden önce iş ve indirmeleri bitirin.')
+            with runtime._http_yazma_kosulu:
+                if runtime._kapatma_istegi.is_set():
+                    raise RuntimeError('Sistem başka bir işlem yürütüyor.')
+                runtime._kapatma_istegi.set()
+                if not runtime._http_yazma_kosulu.wait_for(lambda: not runtime._http_yazma_istekleri, timeout=30):
+                    runtime._kapatma_istegi.clear()
+                    raise RuntimeError('Kayıt işlemleri tamamlanmadı.')
+            try:
+                with runtime._isler_kilit, runtime.pod_setup._lock:
+                    if runtime._kuyruk_calismasi or runtime._ceviri_calismasi or runtime._kuyruk or runtime._ceviri_kuyrugu or runtime.pod_setup._active or runtime.pod_setup._queue:
+                        raise RuntimeError('İçe aktarma sırasında yeni bir iş kuyruğa girdi.')
+
+                def import_progress(state):
+                    if token:
+                        runtime._backup_progress_set(token, stage=state.get('durum', 'Geri yükleniyor'), files=state.get('dosya', 0), bytes=state.get('bayt', 0))
+                    if state.get('durum') == 'sisteme_yerlestiriliyor':
+                        closed = runtime.kasa.hepsini_kapat()
+                        if any((not value for value in closed.values())):
+                            raise RuntimeError('Açık bir kullanıcı kasası mühürlenemedi; veri değiştirilmedi.')
+                result = runtime.kasa.sistem_yedegi_ice_aktar(temp, parola, runtime.DATA_ROOT, runtime.pod_setup._system_settings_path, ilerleme=import_progress)
+                runtime.pod_setup.refresh_data_lock()
+                merged = runtime.pod_setup.refresh_after_system_import()
+                result['model_sayisi'] = merged['model_count']
+                result['lora_sayisi'] = merged['lora_count']
+                result['kurulum_sirasina_eklenen'] = merged.get('queued_after_restore', 0)
+                runtime.pod_setup.checkpoint()
+                if token:
+                    runtime._backup_progress_set(token, status='complete', stage='Geri yükleme tamamlandı; eksik kurulum sırası başlatıldı', files=0, bytes=length, error='')
+                    if retained_upload:
+                        try:
+                            runtime.os.remove(temp)
+                        except OSError:
+                            pass
+            finally:
+                runtime._kapatma_istegi.clear()
+        finally:
+            runtime._system_backup_lock.release()
+        handler._send(200, runtime.json.dumps(result, ensure_ascii=False))
+    except (runtime.kasa.KasaHatasi, OSError, RuntimeError) as exc:
+        if token:
+            runtime._backup_progress_set(token, status='error', stage='Yedek korundu; parolayı veya dosyayı kontrol edin', error=str(exc)[:240])
+        handler._send(400, runtime.json.dumps({'hata': str(exc)}, ensure_ascii=False))
+    finally:
+        if not retained_upload and temp:
+            try:
+                runtime.os.remove(temp)
+            except OSError:
+                pass
+
+
 def handle_setup_get(self, parsed, runtime):
     if parsed.path in ('/', '/index.html'):
         query = runtime.urllib.parse.parse_qs(parsed.query or '')
@@ -69,24 +163,44 @@ def handle_setup_get(self, parsed, runtime):
             status = 404 if 'NoSuchKey' in str(exc) else 502
             self._send(status, runtime.json.dumps({'hata': str(exc)[:240]}, ensure_ascii=False))
             return
-        size = int(item.get('ContentLength', 0))
-        self.send_response(200)
-        self.send_header('Content-Type', 'application/octet-stream')
-        self.send_header('Content-Length', str(size))
-        self.send_header('Content-Disposition', 'attachment; filename="webui-system-' + object_id + '"')
-        self.send_header('Cache-Control', 'no-store')
-        self.end_headers()
-        body = item['Body']
+        _send_backup_stream(self, item, object_id)
+        return
+    if parsed.path == '/api/volume-backups':
+        if not self._setup_yetkili():
+            return
+        vb = getattr(runtime, 'volume_backups', None)
+        if vb is None:
+            self._send(200, runtime.json.dumps({
+                'enabled': False, 'label': 'Volume', 'path': '',
+                'error': 'Volume yedek modülü yüklenemedi.', 'backups': [],
+            }, ensure_ascii=False))
+            return
+        state = dict(vb.status())
+        if state.get('enabled'):
+            try:
+                state.update(vb.list_backups())
+            except vb.VolumeBackupError as exc:
+                state['backups'] = []
+                state['error'] = str(exc)[:240]
+        else:
+            state['backups'] = []
+        self._send(200, runtime.json.dumps(state, ensure_ascii=False))
+        return
+    if parsed.path == '/api/volume-backups/download':
+        if not self._setup_yetkili():
+            return
+        vb = getattr(runtime, 'volume_backups', None)
+        if vb is None:
+            self._send(503, '{"hata":"Volume yedek modülü yüklenemedi."}')
+            return
+        object_id = (runtime.urllib.parse.parse_qs(parsed.query).get('id') or [''])[0]
         try:
-            while True:
-                chunk = body.read(1024 * 1024)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-        except OSError:
-            pass
-        finally:
-            body.close()
+            item = vb.get_object(object_id)
+        except vb.VolumeBackupError as exc:
+            status = 404 if 'bulunamadı' in str(exc) else 400
+            self._send(status, runtime.json.dumps({'hata': str(exc)[:240]}, ensure_ascii=False))
+            return
+        _send_backup_stream(self, item, object_id)
         return
     if parsed.path == '/api/backup-progress':
         if not self._setup_yetkili():
@@ -276,6 +390,156 @@ def handle_setup_post(self, parsed, runtime):
         except runtime.r2_backups.R2Error as exc:
             self._send(400, runtime.json.dumps({'hata': str(exc)[:240]}, ensure_ascii=False))
         return
+    if parsed.path == '/api/volume-backups/create':
+        if not self._setup_yetkili():
+            return
+        vb = getattr(runtime, 'volume_backups', None)
+        if vb is None:
+            self._send(503, '{"hata":"Volume yedek modülü yüklenemedi."}')
+            return
+        vb_status = vb.status()
+        if not vb_status.get('enabled'):
+            self._send(503, runtime.json.dumps({'hata': str(vb_status.get('error') or 'Kalıcı volume bağlı değil.')[:240]}, ensure_ascii=False))
+            return
+        request = self._json_oku()
+        if '__hata__' in request:
+            self._send(400, runtime.json.dumps({'hata': request['__hata__']}))
+            return
+        password = self.headers.get('X-Backup-Password') or ''
+        if not password:
+            self._send(400, '{"hata":"Yedek parolası gerekli."}')
+            return
+        token = runtime.uuid.uuid4().hex
+        name = str(request.get('name') or 'webui-system').strip()[:80] or 'webui-system'
+        if 'include_media' in request:
+            media_excluded = not bool(request.get('include_media'))
+        else:
+            media_excluded = bool(request.get('exclude_media'))
+        label = str(vb_status.get('label') or 'Volume')
+
+        def create_volume_backup():
+            staged = None
+            with runtime._sistem_yedegi_hazirla(password, medya_haric=media_excluded) as path:
+                fd, staged = runtime.tempfile.mkstemp(prefix='webui-volume-backup-', suffix='.wuis.gpg')
+                runtime.os.close(fd)
+                runtime.os.remove(staged)
+                runtime.os.replace(path, staged)
+            try:
+                total = runtime.os.path.getsize(staged)
+                stage = f'{label} deposuna kaydediliyor'
+                runtime._backup_progress_set(token, status='running', stage=stage, bytes=0, total=total, error='')
+                result = vb.upload_file(
+                    staged, name,
+                    callback=runtime._r2_progress_callback(token, stage, total),
+                    metadata={'has_media': not media_excluded, 'name': name},
+                )
+                return {'id': result['id'], 'name': result['name'], 'size': result['size']}
+            finally:
+                if staged:
+                    try:
+                        runtime.os.remove(staged)
+                    except OSError:
+                        pass
+        try:
+            runtime._r2_start_job(token, create_volume_backup, f'Şifreli yedek {label} deposuna kaydedildi')
+        except Exception as exc:
+            self._send(503, runtime.json.dumps({'hata': str(exc)[:240]}, ensure_ascii=False))
+            return
+        self._send(202, runtime.json.dumps({'job_id': token}, ensure_ascii=False))
+        return
+    if parsed.path == '/api/volume-backups/restore':
+        if not self._setup_yetkili():
+            return
+        vb = getattr(runtime, 'volume_backups', None)
+        if vb is None:
+            self._send(503, '{"hata":"Volume yedek modülü yüklenemedi."}')
+            return
+        request = self._json_oku()
+        if '__hata__' in request:
+            self._send(400, runtime.json.dumps({'hata': request['__hata__']}))
+            return
+        object_id = request.get('id')
+        if not vb.is_backup_id(object_id):
+            self._send(400, '{"hata":"Yedek kaydı kimliği geçersiz."}')
+            return
+        parola = self.headers.get('X-Backup-Password') or ''
+        if not parola:
+            self._send(400, '{"hata":"Yedek parolası gerekli."}')
+            return
+        token = request.get('token')
+        if token is not None and not runtime._backup_upload_path(token):
+            self._send(400, '{"hata":"Yedek oturumu geçersiz."}')
+            return
+        try:
+            meta = vb.head_backup(object_id)
+        except vb.VolumeBackupError as exc:
+            status = 404 if 'bulunamadı' in str(exc) else 400
+            self._send(status, runtime.json.dumps({'hata': str(exc)[:240]}, ensure_ascii=False))
+            return
+        total = int(meta.get('size') or 0)
+        if total <= 0 or total > 100 * 1024 * 1024 * 1024:
+            self._send(413, '{"hata":"Yedek boş veya 100 GiB sınırını aşıyor."}')
+            return
+        try:
+            free_bytes = runtime.shutil.disk_usage(runtime.DATA_ROOT).free
+        except OSError:
+            free_bytes = 0
+        if free_bytes < total * 3 + 512 * 1024 * 1024:
+            self._send(507, '{"hata":"Yedeği güvenle geri yüklemek için geçici diskte yeterli boş alan yok."}')
+            return
+        fd, temp = runtime.tempfile.mkstemp(prefix='volume-import-', suffix='.wuis.gpg')
+        runtime.os.close(fd)
+        try:
+            if token:
+                runtime._backup_progress_set(token, status='running', stage='Yedek geçici diske alınıyor', bytes=0, total=total, error='')
+            vb.download_file(object_id, temp, callback=runtime._r2_progress_callback(token, 'Yedek geçici diske alınıyor', total) if token else None)
+        except vb.VolumeBackupError as exc:
+            try:
+                runtime.os.remove(temp)
+            except OSError:
+                pass
+            if token:
+                runtime._backup_progress_set(token, status='error', stage='Yedek okunamadı', error=str(exc)[:240])
+            self._send(400, runtime.json.dumps({'hata': str(exc)[:240]}, ensure_ascii=False))
+            return
+        _execute_system_backup_import(self, runtime, temp, parola, token=token, retained_upload=False)
+        return
+    if parsed.path == '/api/volume-backups/delete':
+        if not self._setup_yetkili():
+            return
+        vb = getattr(runtime, 'volume_backups', None)
+        if vb is None:
+            self._send(503, '{"hata":"Volume yedek modülü yüklenemedi."}')
+            return
+        request = self._json_oku()
+        if '__hata__' in request:
+            self._send(400, runtime.json.dumps({'hata': request['__hata__']}))
+            return
+        try:
+            object_id = request.get('id')
+            if not vb.is_backup_id(object_id):
+                raise vb.VolumeBackupError('Yedek kaydı kimliği geçersiz.')
+            vb.delete_backup(object_id)
+            self._send(200, '{"deleted":true}')
+        except vb.VolumeBackupError as exc:
+            status = 404 if 'bulunamadı' in str(exc) else 400
+            self._send(status, runtime.json.dumps({'hata': str(exc)[:240]}, ensure_ascii=False))
+        return
+    if parsed.path == '/api/flex-checkpoint':
+        if not self._setup_yetkili():
+            return
+        storage = runtime.pod_setup.storage_status()
+        flex_active = getattr(runtime.pod_setup, '_flex', None) is not None or bool(storage.get('storage_persistent'))
+        if not flex_active:
+            self._send(409, '{"hata":"Şifreli Flex kalıcılığı etkin değil."}')
+            return
+        try:
+            runtime.pod_setup.checkpoint()
+        except Exception as exc:
+            self._send(500, runtime.json.dumps({'hata': str(exc)[:240]}, ensure_ascii=False))
+            return
+        self._send(200, runtime.json.dumps({'synced': True, 'mesaj': 'Flex yedeği güncellendi.'}, ensure_ascii=False))
+        return
     if parsed.path == '/api/backup-export':
         if not self._setup_yetkili():
             return
@@ -371,75 +635,7 @@ def handle_setup_post(self, parsed, runtime):
                     pass
                 self._send(400, runtime.json.dumps({'hata': str(exc)}, ensure_ascii=False))
                 return
-        length = runtime.os.path.getsize(temp)
-        try:
-            free_bytes = runtime.shutil.disk_usage(runtime.DATA_ROOT).free
-        except OSError:
-            free_bytes = 0
-        if free_bytes < length * 2 + 512 * 1024 * 1024:
-            if not retained_upload:
-                try:
-                    runtime.os.remove(temp)
-                except OSError:
-                    pass
-            self._send(507, '{"hata":"Yedeği güvenle geri yüklemek için geçici diskte yeterli boş alan yok."}')
-            return
-        try:
-            if token:
-                runtime._backup_progress_set(token, status='running', stage='Parola ve yedek doğrulanıyor', bytes=0, files=0, error='')
-            if not runtime._system_backup_lock.acquire(blocking=False):
-                raise RuntimeError('Başka bir sistem yedeği işlemi sürüyor.')
-            try:
-                with runtime._isler_kilit, runtime.pod_setup._lock:
-                    if runtime._kuyruk_calismasi or runtime._ceviri_calismasi or runtime._kuyruk or runtime._ceviri_kuyrugu or runtime.pod_setup._active or runtime.pod_setup._queue:
-                        raise RuntimeError('Yedeği yüklemeden önce iş ve indirmeleri bitirin.')
-                with runtime._http_yazma_kosulu:
-                    if runtime._kapatma_istegi.is_set():
-                        raise RuntimeError('Sistem başka bir işlem yürütüyor.')
-                    runtime._kapatma_istegi.set()
-                    if not runtime._http_yazma_kosulu.wait_for(lambda: not runtime._http_yazma_istekleri, timeout=30):
-                        runtime._kapatma_istegi.clear()
-                        raise RuntimeError('Kayıt işlemleri tamamlanmadı.')
-                try:
-                    with runtime._isler_kilit, runtime.pod_setup._lock:
-                        if runtime._kuyruk_calismasi or runtime._ceviri_calismasi or runtime._kuyruk or runtime._ceviri_kuyrugu or runtime.pod_setup._active or runtime.pod_setup._queue:
-                            raise RuntimeError('İçe aktarma sırasında yeni bir iş kuyruğa girdi.')
-
-                    def import_progress(state):
-                        if token:
-                            runtime._backup_progress_set(token, stage=state.get('durum', 'Geri yükleniyor'), files=state.get('dosya', 0), bytes=state.get('bayt', 0))
-                        if state.get('durum') == 'sisteme_yerlestiriliyor':
-                            closed = runtime.kasa.hepsini_kapat()
-                            if any((not value for value in closed.values())):
-                                raise RuntimeError('Açık bir kullanıcı kasası mühürlenemedi; veri değiştirilmedi.')
-                    result = runtime.kasa.sistem_yedegi_ice_aktar(temp, parola, runtime.DATA_ROOT, runtime.pod_setup._system_settings_path, ilerleme=import_progress)
-                    runtime.pod_setup.refresh_data_lock()
-                    merged = runtime.pod_setup.refresh_after_system_import()
-                    result['model_sayisi'] = merged['model_count']
-                    result['lora_sayisi'] = merged['lora_count']
-                    result['kurulum_sirasina_eklenen'] = merged.get('queued_after_restore', 0)
-                    runtime.pod_setup.checkpoint()
-                    if token:
-                        runtime._backup_progress_set(token, status='complete', stage='Geri yükleme tamamlandı; eksik kurulum sırası başlatıldı', files=0, bytes=length, error='')
-                        try:
-                            runtime.os.remove(temp)
-                        except OSError:
-                            pass
-                finally:
-                    runtime._kapatma_istegi.clear()
-            finally:
-                runtime._system_backup_lock.release()
-            self._send(200, runtime.json.dumps(result, ensure_ascii=False))
-        except (runtime.kasa.KasaHatasi, OSError, RuntimeError) as exc:
-            if token:
-                runtime._backup_progress_set(token, status='error', stage='Yedek korundu; parolayı veya dosyayı kontrol edin', error=str(exc)[:240])
-            self._send(400, runtime.json.dumps({'hata': str(exc)}, ensure_ascii=False))
-        finally:
-            if not retained_upload and temp:
-                try:
-                    runtime.os.remove(temp)
-                except OSError:
-                    pass
+        _execute_system_backup_import(self, runtime, temp, parola, token=token, retained_upload=retained_upload)
         return
     if runtime._kapatma_istegi.is_set():
         self._send(503, '{"hata":"Sistem yedeği hazırlanıyor; kısa süre sonra yeniden deneyin."}')

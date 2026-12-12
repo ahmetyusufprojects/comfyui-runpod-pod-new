@@ -3,7 +3,10 @@
 Shared runtime state and public compatibility API live in pod_setup.
 """
 
+import re
 import pod_setup as _ctx
+
+_BACKUP_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 
 def prepare_data(data_root, accounts):
     """Use a mounted volume, or keep the app on container disk if absent."""
@@ -67,7 +70,11 @@ def prepare_data(data_root, accounts):
     settings["default_download_order"] = [
         group for group in settings.get("default_download_order", [])
         if group in _ctx.CATALOG and _ctx.CATALOG[group].get("enabled", True)]
-    _ctx._system_settings_write(settings)
+    _ctx._bootstrapping = True
+    try:
+        _ctx._system_settings_write(settings)
+    finally:
+        _ctx._bootstrapping = False
     _ctx._apply_saved_links(settings)
     _ctx._ready = True
     if _ctx._flex is not None:
@@ -118,8 +125,43 @@ def refresh_data_lock():
 
 
 def storage_status():
-    return {"storage_mode": _ctx._storage_mode,
-            "storage_persistent": _ctx._storage_mode == "persistent"}
+    root = _ctx.Path("/")
+    requested_mount = _ctx.Path(
+        (_ctx.os.environ.get("POD_VOLUME_MOUNT") or "/workspace").strip() or "/workspace"
+    ).resolve()
+    volume_attached = False
+    mount = root
+    try:
+        mount = _ctx.Path(_ctx.validate_mount()).resolve()
+        volume_attached = (mount == requested_mount and mount != root)
+    except (RuntimeError, OSError):
+        volume_attached = False
+
+    volume_label = (_ctx.os.environ.get("POD_VOLUME_LABEL") or "").strip() or "Volume"
+    flex_prefix = (_ctx.os.environ.get("POD_FLEX_PREFIX") or "").strip()
+    flex_key = (_ctx.os.environ.get("POD_FLEX_ENCRYPTION_KEY") or "").strip()
+    flex_configured = _ctx._flex is not None
+    flex_key_missing = bool(volume_attached and flex_prefix and not flex_key)
+
+    backup_prefix = (_ctx.os.environ.get("POD_BACKUP_PREFIX") or "backups").strip() or "backups"
+    backup_dir = ""
+    backup_dir_available = False
+    if volume_attached and _BACKUP_PREFIX_RE.fullmatch(backup_prefix):
+        candidate = (mount / backup_prefix).resolve()
+        if candidate.parent == mount and not candidate.is_symlink():
+            backup_dir = str(candidate)
+            backup_dir_available = True
+
+    return {
+        "storage_mode": _ctx._storage_mode,
+        "storage_persistent": _ctx._storage_mode == "persistent",
+        "volume_attached": volume_attached,
+        "volume_label": volume_label,
+        "backup_dir_available": backup_dir_available,
+        "backup_dir": backup_dir,
+        "flex_configured": flex_configured,
+        "flex_key_missing": flex_key_missing,
+    }
 
 
 def status():

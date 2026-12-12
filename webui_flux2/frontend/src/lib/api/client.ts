@@ -44,10 +44,33 @@ export interface MainHealth {
 
 export interface SetupHealth {
   hazir: boolean;
-  hata: boolean;
+  hata: boolean | string;
   parolasiz: boolean;
   storage_mode?: string;
   storage_persistent?: boolean;
+  volume_attached?: boolean;
+  volume_label?: string;
+  backup_dir_available?: boolean;
+  backup_dir?: string;
+  flex_configured?: boolean;
+  flex_key_missing?: boolean;
+}
+
+export interface BackupEntry {
+  id: string;
+  name: string;
+  size: number;
+  modified?: string;
+  created_at?: string;
+  has_media?: boolean | null;
+}
+
+export interface VolumeBackupsState {
+  enabled: boolean;
+  label: string;
+  path: string;
+  error: string;
+  backups: BackupEntry[];
 }
 
 export type HealthStatus = MainHealth | SetupHealth;
