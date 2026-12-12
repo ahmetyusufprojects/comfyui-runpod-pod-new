@@ -597,3 +597,78 @@ def test_engine_colab_t4_defaults_and_models_json_llm_4b(monkeypatch):
     assert non_colab_defaults["threads"] == 8
     assert non_colab_defaults["batch"] == 4096
     assert non_colab_defaults["ubatch"] == 1024
+
+
+def test_downloads_fast_verification_and_single_pass_stage(monkeypatch, tmp_path):
+    downloads, ctx, runtime, drive, _events = _load_downloads(monkeypatch, tmp_path)
+    monkeypatch.setenv("WEBUI_COLAB", "1")
+    monkeypatch.setenv("POD_VOLUME_MOUNT", str(drive))
+
+    payload = b"fast-verified-model-payload"
+    sha = hashlib.sha256(payload).hexdigest()
+    file_spec = {
+        "dir": "checkpoints",
+        "name": "cached_model.safetensors",
+        "source": "url",
+        "url": "https://example.invalid/cached.safetensors",
+        "size": len(payload),
+        "sha256": sha,
+    }
+    target = ctx.MODELS / "checkpoints" / "cached_model.safetensors"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(payload)
+    downloads._write_verification(target, file_spec)
+
+    # 1. Pre-verified existing model skips full SHA-256 re-hashing completely
+    def fail_if_rehashed(*_a, **_kw):
+        raise AssertionError("_valid_model should not re-hash an already verified file")
+
+    ctx._valid_model = fail_if_rehashed
+    downloads._model(file_spec, threading.Event(), "zimage")
+    ctx._valid_model = downloads._valid_model
+
+    # 2. Size mismatch rejects immediately without reading/hashing
+    assert downloads._valid_model(target, {**file_spec, "size": len(payload) + 10}) is False
+
+    # 3. Cancel stops verification promptly
+    cancelled = threading.Event()
+    cancelled.set()
+    try:
+        downloads._valid_model(target, file_spec, cancel=cancelled, group="zimage")
+        raise AssertionError("Expected DownloadCancelled")
+    except ctx.DownloadCancelled:
+        pass
+
+    # 4. Single-pass staged promote verifies hash while copying and rejects corrupt source
+    stage_src = runtime / ".download-stage" / "corrupt.part"
+    stage_src.parent.mkdir(parents=True, exist_ok=True)
+    stage_src.write_bytes(b"corrupted-bytes-same-len-xx")
+    corrupt_dest = drive / "models" / "checkpoints" / "corrupt.safetensors"
+    ok = downloads._promote_to_target(
+        stage_src,
+        corrupt_dest,
+        {**file_spec, "name": "corrupt.safetensors", "size": len(b"corrupted-bytes-same-len-xx")},
+        threading.Event(),
+        "zimage",
+        use_stage=True,
+        verify_sha256=True,
+    )
+    assert ok is False
+    assert not corrupt_dest.exists()
+    assert not corrupt_dest.with_name(corrupt_dest.name + ".tmp").exists()
+
+    # Valid staged promote succeeds in one pass and writes .verified marker
+    stage_src.write_bytes(payload)
+    ok_dest = drive / "models" / "checkpoints" / "promoted.safetensors"
+    ok2 = downloads._promote_to_target(
+        stage_src,
+        ok_dest,
+        {**file_spec, "name": "promoted.safetensors"},
+        threading.Event(),
+        "zimage",
+        use_stage=True,
+        verify_sha256=True,
+    )
+    assert ok2 is True
+    assert ok_dest.read_bytes() == payload
+    assert downloads._model_verified(ok_dest, {**file_spec, "name": "promoted.safetensors"}) is True

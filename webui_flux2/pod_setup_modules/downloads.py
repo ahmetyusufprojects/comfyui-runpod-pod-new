@@ -121,16 +121,75 @@ def _staging_plan(target: Path, file: dict) -> tuple[bool, Path | None]:
     return True, stage_dir / f"{safe_name}.part"
 
 
-def _promote_to_target(source: Path, target: Path, file: dict, cancel, group: str, *, use_stage: bool) -> None:
+_VERIFY_CHUNK_SIZE = 8 * 1024 * 1024
+
+
+def _size_matches(path: Path, file: dict) -> bool:
+    try:
+        actual = path.stat().st_size
+    except OSError:
+        return False
+    if actual <= 0:
+        return False
+    expected_size = int(file.get("size") or 0)
+    if expected_size > 0 and actual != expected_size:
+        return False
+    return True
+
+
+def _hf_metadata_matches_sha256(local_dir: Path, file: dict) -> bool:
+    """Return True when huggingface_hub recorded an LFS ETag matching the expected SHA-256."""
+    expected = (file.get("sha256") or "").strip().lower()
+    if not expected:
+        return True
+    try:
+        from huggingface_hub._local_folder import get_local_download_paths
+
+        paths = get_local_download_paths(_ctx.Path(local_dir), file["path"])
+        lines = paths.metadata_path.read_text(encoding="utf-8").splitlines()
+        if len(lines) < 2:
+            return False
+        etag = lines[1].strip().strip('"').lower()
+        return bool(etag) and etag == expected
+    except (ImportError, OSError, ValueError, IndexError, AttributeError):
+        return False
+
+
+def _call_valid_model(path: Path, file: dict, cancel=None, group: str | None = None) -> bool:
+    validator = getattr(_ctx, "_valid_model", _valid_model)
+    if validator is _valid_model:
+        return _valid_model(path, file, cancel=cancel, group=group)
+    return bool(validator(path, file))
+
+
+def _promote_to_target(
+    source: Path,
+    target: Path,
+    file: dict,
+    cancel,
+    group: str,
+    *,
+    use_stage: bool,
+    verify_sha256: bool = False,
+) -> bool:
+    if not _size_matches(source, file):
+        return False
+    expected = (file.get("sha256") or "").strip().lower() if verify_sha256 else ""
     target.parent.mkdir(parents=True, exist_ok=True)
     if not use_stage:
+        if verify_sha256 and not _call_valid_model(source, file, cancel=cancel, group=group):
+            return False
         source.replace(target)
         _ctx._write_verification(target, file)
-        return
+        return True
     tmp_dest = target.with_name(target.name + ".tmp")
     total = source.stat().st_size if source.is_file() else file.get("size")
     copied = 0
-    last_report = 0.0
+    previous_copied = 0
+    last_report = _ctx.time.monotonic()
+    stage_label = "Drive'a kopyalanıyor ve doğrulanıyor" if expected else "Drive'a kopyalanıyor"
+    hasher = _ctx.hashlib.sha256() if expected else None
+    is_drive = _is_drive_destination(target)
     try:
         with source.open("rb") as src_stream, tmp_dest.open("wb") as dst_stream:
             while True:
@@ -138,25 +197,35 @@ def _promote_to_target(source: Path, target: Path, file: dict, cancel, group: st
                     raise _ctx.DownloadCancelled(
                         "Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir."
                     )
-                chunk = src_stream.read(4 * 1024 * 1024)
+                chunk = src_stream.read(_VERIFY_CHUNK_SIZE)
                 if not chunk:
                     break
+                if hasher is not None:
+                    hasher.update(chunk)
                 dst_stream.write(chunk)
                 copied += len(chunk)
                 now = _ctx.time.monotonic()
                 if now - last_report >= 0.5:
+                    rate = max(0, copied - previous_copied) / max(now - last_report, 0.001) / (1024 * 1024)
                     _ctx._progress(
                         group,
-                        "Drive'a kopyalanıyor",
+                        stage_label,
                         name=file["name"],
                         downloaded=copied,
                         total=total,
+                        rate=round(rate, 2),
                     )
                     last_report = now
+                    previous_copied = copied
             dst_stream.flush()
-            os.fsync(dst_stream.fileno())
+            if not is_drive:
+                os.fsync(dst_stream.fileno())
+        if hasher is not None and hasher.hexdigest().lower() != expected:
+            tmp_dest.unlink(missing_ok=True)
+            return False
         os.replace(tmp_dest, target)
         _ctx._write_verification(target, file)
+        return True
     except BaseException:
         tmp_dest.unlink(missing_ok=True)
         raise
@@ -338,14 +407,17 @@ def _model(file, cancel, group):
     directory = _ctx.MODELS / file["dir"]
     target = directory / file["name"]
     if target.is_file() and target.stat().st_size:
+        verified_fn = getattr(_ctx, "_model_verified", _model_verified)
+        if verified_fn(target, file) and _size_matches(target, file):
+            return
         _ctx._progress(
             group,
             "Dosya doğrulanıyor",
             name=file["name"],
-            downloaded=target.stat().st_size,
-            total=file.get("size"),
+            downloaded=0,
+            total=file.get("size") or target.stat().st_size,
         )
-        if _ctx._valid_model(target, file):
+        if _call_valid_model(target, file, cancel=cancel, group=group):
             _ctx._write_verification(target, file)
             return
         target.unlink(missing_ok=True)
@@ -441,16 +513,22 @@ except HfHubHTTPError as e:
                 token = (_ctx.os.environ.get("HF_TOKEN") or "").strip()
                 headers = {"Authorization": f"Bearer {token}"} if token and not token.startswith("{{") else None
                 if _aria2c_download(_hf_resolve_url(file), aria2_part, file, cancel, group, headers=headers):
-                    _ctx._progress(
-                        group,
-                        "Dosya doğrulanıyor",
-                        name=file["name"],
-                        downloaded=aria2_part.stat().st_size if aria2_part.is_file() else 0,
-                        total=file.get("size"),
-                    )
-                    if _ctx._valid_model(aria2_part, file):
-                        _promote_to_target(aria2_part, target, file, cancel, group, use_stage=use_stage)
-                        return
+                    if use_stage and getattr(_ctx, "_valid_model", _valid_model) is _valid_model:
+                        if _promote_to_target(
+                            aria2_part, target, file, cancel, group, use_stage=True, verify_sha256=True
+                        ):
+                            return
+                    else:
+                        _ctx._progress(
+                            group,
+                            "Dosya doğrulanıyor",
+                            name=file["name"],
+                            downloaded=0,
+                            total=file.get("size") or (aria2_part.stat().st_size if aria2_part.is_file() else 0),
+                        )
+                        if _call_valid_model(aria2_part, file, cancel=cancel, group=group):
+                            if _promote_to_target(aria2_part, target, file, cancel, group, use_stage=use_stage):
+                                return
                     aria2_part.unlink(missing_ok=True)
                 continue
 
@@ -578,16 +656,30 @@ except HfHubHTTPError as e:
                     _backoff_sleep(delay, cancel)
                     continue
                 if not stalled and process.returncode == 0:
-                    _ctx._progress(
-                        group,
-                        "Dosya doğrulanıyor",
-                        name=file["name"],
-                        downloaded=source.stat().st_size if source.is_file() else 0,
-                        total=file.get("size"),
+                    hf_verified = (
+                        getattr(_ctx, "_valid_model", _valid_model) is _valid_model
+                        and _size_matches(source, file)
+                        and _hf_metadata_matches_sha256(incoming, file)
                     )
-                    if _ctx._valid_model(source, file):
-                        _promote_to_target(source, target, file, cancel, group, use_stage=use_stage)
-                        return
+                    if hf_verified:
+                        if _promote_to_target(source, target, file, cancel, group, use_stage=use_stage):
+                            return
+                    elif use_stage and getattr(_ctx, "_valid_model", _valid_model) is _valid_model:
+                        if _promote_to_target(
+                            source, target, file, cancel, group, use_stage=True, verify_sha256=True
+                        ):
+                            return
+                    else:
+                        _ctx._progress(
+                            group,
+                            "Dosya doğrulanıyor",
+                            name=file["name"],
+                            downloaded=0,
+                            total=file.get("size") or (source.stat().st_size if source.is_file() else 0),
+                        )
+                        if _call_valid_model(source, file, cancel=cancel, group=group):
+                            if _promote_to_target(source, target, file, cancel, group, use_stage=use_stage):
+                                return
                     source.unlink(missing_ok=True)
                 break
 
@@ -662,16 +754,20 @@ except Exception:
             headers={"Authorization": f"Bearer {token}"},
         )
         if used_aria2:
-            _ctx._progress(
-                group,
-                "Dosya doğrulanıyor",
-                name=file["name"],
-                downloaded=temp.stat().st_size if temp.is_file() else 0,
-                total=file.get("size"),
-            )
-            if _ctx._valid_model(temp, file):
-                _promote_to_target(temp, target, file, cancel, group, use_stage=use_stage)
-                return
+            if use_stage and getattr(_ctx, "_valid_model", _valid_model) is _valid_model:
+                if _promote_to_target(temp, target, file, cancel, group, use_stage=True, verify_sha256=True):
+                    return
+            else:
+                _ctx._progress(
+                    group,
+                    "Dosya doğrulanıyor",
+                    name=file["name"],
+                    downloaded=0,
+                    total=file.get("size") or (temp.stat().st_size if temp.is_file() else 0),
+                )
+                if _call_valid_model(temp, file, cancel=cancel, group=group):
+                    if _promote_to_target(temp, target, file, cancel, group, use_stage=use_stage):
+                        return
             temp.unlink(missing_ok=True)
 
         returncode = 1
@@ -685,28 +781,37 @@ except Exception:
             break
 
         if returncode == 43:
-            _ctx._progress(
-                group,
-                "Dosya doğrulanıyor",
-                name=file["name"],
-                downloaded=temp.stat().st_size if temp.is_file() else 0,
-                total=file.get("size"),
-            )
-        if returncode == 43 and _ctx._valid_model(temp, file):
-            _promote_to_target(temp, target, file, cancel, group, use_stage=use_stage)
-            return
+            if use_stage and getattr(_ctx, "_valid_model", _valid_model) is _valid_model:
+                if _promote_to_target(temp, target, file, cancel, group, use_stage=True, verify_sha256=True):
+                    return
+            else:
+                _ctx._progress(
+                    group,
+                    "Dosya doğrulanıyor",
+                    name=file["name"],
+                    downloaded=0,
+                    total=file.get("size") or (temp.stat().st_size if temp.is_file() else 0),
+                )
+                if _call_valid_model(temp, file, cancel=cancel, group=group):
+                    if _promote_to_target(temp, target, file, cancel, group, use_stage=use_stage):
+                        return
         if returncode == 42:
             raise RuntimeError(_civitai_rejected_token_message())
         if returncode:
             raise RuntimeError("Civitai modeli indirilemedi; kurulum logunu kontrol edin.")
+        if use_stage and getattr(_ctx, "_valid_model", _valid_model) is _valid_model:
+            if not _promote_to_target(temp, target, file, cancel, group, use_stage=True, verify_sha256=True):
+                temp.unlink(missing_ok=True)
+                raise RuntimeError("Model dosyasının bütünlüğü doğrulanamadı.")
+            return
         _ctx._progress(
             group,
             "Dosya doğrulanıyor",
             name=file["name"],
-            downloaded=temp.stat().st_size if temp.is_file() else 0,
-            total=file.get("size"),
+            downloaded=0,
+            total=file.get("size") or (temp.stat().st_size if temp.is_file() else 0),
         )
-        if not _ctx._valid_model(temp, file):
+        if not _call_valid_model(temp, file, cancel=cancel, group=group):
             temp.unlink(missing_ok=True)
             raise RuntimeError("Model dosyasının bütünlüğü doğrulanamadı.")
         _promote_to_target(temp, target, file, cancel, group, use_stage=use_stage)
@@ -748,16 +853,20 @@ except Exception:
     try:
         used_aria2 = _aria2c_download(file["url"], temp, file, cancel, group)
         if used_aria2:
-            _ctx._progress(
-                group,
-                "Dosya doğrulanıyor",
-                name=file["name"],
-                downloaded=temp.stat().st_size if temp.is_file() else 0,
-                total=file.get("size"),
-            )
-            if _ctx._valid_model(temp, file):
-                _promote_to_target(temp, target, file, cancel, group, use_stage=use_stage)
-                return
+            if use_stage and getattr(_ctx, "_valid_model", _valid_model) is _valid_model:
+                if _promote_to_target(temp, target, file, cancel, group, use_stage=True, verify_sha256=True):
+                    return
+            else:
+                _ctx._progress(
+                    group,
+                    "Dosya doğrulanıyor",
+                    name=file["name"],
+                    downloaded=0,
+                    total=file.get("size") or (temp.stat().st_size if temp.is_file() else 0),
+                )
+                if _call_valid_model(temp, file, cancel=cancel, group=group):
+                    if _promote_to_target(temp, target, file, cancel, group, use_stage=use_stage):
+                        return
             temp.unlink(missing_ok=True)
 
         returncode = 1
@@ -772,14 +881,19 @@ except Exception:
 
         if returncode:
             raise RuntimeError("Model indirilemedi; kurulum logunu kontrol edin.")
+        if use_stage and getattr(_ctx, "_valid_model", _valid_model) is _valid_model:
+            if not _promote_to_target(temp, target, file, cancel, group, use_stage=True, verify_sha256=True):
+                temp.unlink(missing_ok=True)
+                raise RuntimeError("Model dosyasının bütünlüğü doğrulanamadı.")
+            return
         _ctx._progress(
             group,
             "Dosya doğrulanıyor",
             name=file["name"],
-            downloaded=temp.stat().st_size if temp.is_file() else 0,
-            total=file.get("size"),
+            downloaded=0,
+            total=file.get("size") or (temp.stat().st_size if temp.is_file() else 0),
         )
-        if not _ctx._valid_model(temp, file):
+        if not _call_valid_model(temp, file, cancel=cancel, group=group):
             temp.unlink(missing_ok=True)
             raise RuntimeError("Model dosyasının bütünlüğü doğrulanamadı.")
         _promote_to_target(temp, target, file, cancel, group, use_stage=use_stage)
@@ -789,14 +903,44 @@ except Exception:
             staged_part.with_name(staged_part.name + ".aria2").unlink(missing_ok=True)
 
 
-def _valid_model(path, file):
-    if not path.is_file() or not path.stat().st_size:
+def _valid_model(path, file, *, cancel=None, group=None):
+    if not _size_matches(path, file):
         return False
     expected = file.get("sha256")
     if expected is None:
         return True
+    expected_lower = str(expected).strip().lower()
+    total = path.stat().st_size
+    hasher = _ctx.hashlib.sha256()
+    hashed = 0
+    previous_hashed = 0
+    last_report = _ctx.time.monotonic()
     with path.open("rb") as stream:
-        return _ctx.hashlib.file_digest(stream, "sha256").hexdigest() == expected
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise _ctx.DownloadCancelled(
+                    "Model doğrulaması iptal edildi; kaldığı yer korunup devam ettirilebilir."
+                )
+            chunk = stream.read(_VERIFY_CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            hashed += len(chunk)
+            if group is not None:
+                now = _ctx.time.monotonic()
+                if now - last_report >= 0.5:
+                    rate = max(0, hashed - previous_hashed) / max(now - last_report, 0.001) / (1024 * 1024)
+                    _ctx._progress(
+                        group,
+                        "Dosya doğrulanıyor",
+                        name=file.get("name"),
+                        downloaded=hashed,
+                        total=total,
+                        rate=round(rate, 2),
+                    )
+                    last_report = now
+                    previous_hashed = hashed
+    return hasher.hexdigest().lower() == expected_lower
 
 
 def _verification_file(path):
