@@ -279,6 +279,10 @@ def test_colab_launch_helpers_and_notebook_structure(monkeypatch, tmp_path):
     launch.resolve_secrets(env_with_key)
     assert env_with_key["POD_ALLOW_EPHEMERAL_DATA"] == "0"
 
+    env_civitai_alias = {"COLAB_NONINTERACTIVE": "1", "CIVITAI_API_KEY": " civitai-alias-123 "}
+    launch.resolve_secrets(env_civitai_alias)
+    assert env_civitai_alias["CIVITAI_TOKEN"] == "civitai-alias-123"
+
     notebook_path = REPO_ROOT / "colab" / "ComfyUI_WebUI_Colab.ipynb"
     notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
     assert notebook["nbformat"] == 4
@@ -290,6 +294,8 @@ def test_colab_launch_helpers_and_notebook_structure(monkeypatch, tmp_path):
     assert "DRIVE_DIR" in source and "@param" in source
     assert "TUNNEL_MODE" in source
     assert "PERSIST_MODELS" in source
+    assert 'HF_TOKEN = ""' in source and 'os.environ["HF_TOKEN"]' in source
+    assert 'CIVITAI_API_KEY = ""' in source and 'os.environ["CIVITAI_TOKEN"]' in source
     assert "launch.py" in source
 
 

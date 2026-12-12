@@ -609,6 +609,10 @@ def resolve_secrets(environ: dict[str, str] | None = None) -> dict[str, str]:
             secret = _read_colab_secret(name)
             if secret:
                 env[name] = secret
+    if not env.get("CIVITAI_TOKEN"):
+        alias = (env.get("CIVITAI_API_KEY") or "").strip() or _read_colab_secret("CIVITAI_API_KEY")
+        if alias:
+            env["CIVITAI_TOKEN"] = alias
 
     volume_mount = resolve_drive_volume_mount(env)
     has_snapshots = False
