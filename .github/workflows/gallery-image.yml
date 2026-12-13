@@ -214,9 +214,9 @@ jobs:
           assert b"Model kurulumu" in legacy_setup
           first_run = json.load(urllib.request.urlopen(
               "http://127.0.0.1:8189/api/kurulum-durumu", timeout=2))
-          assert first_run == {"kurulu": False, "runpod": True,
-                               "storage_mode": "ephemeral",
-                               "storage_persistent": False}, first_run
+          assert first_run["kurulu"] is False and first_run["runpod"] is True
+          assert first_run["storage_mode"] == "ephemeral"
+          assert first_run["storage_persistent"] is False, first_run
           installer = json.load(urllib.request.urlopen(
               "http://127.0.0.1:8192/api/pod-kurulum", timeout=2))
           assert installer["hazir"] is True and installer["storage_mode"] == "ephemeral", installer
