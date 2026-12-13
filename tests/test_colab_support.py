@@ -673,7 +673,8 @@ def test_server_colab_proxy_origin_forwarded_proto_and_cookies(monkeypatch):
 
 
 def test_volume_backups_crud_and_security(monkeypatch, tmp_path):
-    import volume_backups
+    import flex_store
+    volume_backups = flex_store.volume_backups
 
     mount = tmp_path / "drive" / "MyDrive" / "MoodyWebUI"
     mount.mkdir(parents=True)
@@ -859,7 +860,8 @@ def test_volume_backups_and_flex_checkpoint_routes(monkeypatch, tmp_path):
     import shutil as _shutil
     import tempfile
     import urllib.parse
-    import volume_backups
+    import flex_store
+    volume_backups = flex_store.volume_backups
     from api.legacy_setup_routes import handle_setup_get, handle_setup_post
 
     mount = tmp_path / "drive" / "MyDrive" / "MoodyWebUI"

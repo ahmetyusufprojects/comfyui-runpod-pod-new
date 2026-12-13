@@ -77,7 +77,8 @@ if RUNPOD_MODE:
     import pod_setup
     import app_update
     import r2_backups
-    import volume_backups
+    import flex_store
+    volume_backups = flex_store.volume_backups
 
 _app_update_lock = threading.Lock()
 _app_update_state = {"status": "idle"}
