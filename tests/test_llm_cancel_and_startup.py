@@ -310,3 +310,94 @@ def test_gpu_backend_dogrula_caches_per_binary_and_invalidates_on_change(monkeyp
     binary.write_bytes(b"v2-updated-binary")
     llm._gpu_backend_dogrula()
     assert calls["count"] == 2
+
+
+def test_durdur_kills_unresponsive_linux_process_on_terminate_timeout(monkeypatch, tmp_path):
+    """On Linux, durdur() must SIGKILL _linux_process if terminate()+wait times out."""
+    if llm.os.name == "nt":
+        pytest.skip("Linux/Colab process stop test")
+    pid_path = tmp_path / "llama.pid"
+    monkeypatch.setattr(llm, "PID_PATH", str(pid_path))
+    llm._pid_yaz(727272, 8192)
+
+    events = []
+
+    class _StubbornProc:
+        pid = 727272
+
+        def terminate(self):
+            events.append("terminate")
+
+        def kill(self):
+            events.append("kill")
+
+        def wait(self, timeout=None):
+            if "kill" not in events:
+                raise llm.subprocess.TimeoutExpired(cmd=["llama-server"], timeout=timeout)
+            events.append("wait_after_kill")
+            return -9
+
+    monkeypatch.setattr(llm, "_linux_process", _StubbornProc())
+    monkeypatch.setattr(llm, "_surec_yasiyor", lambda pid: pid == 727272 and "kill" not in events)
+
+    llm.durdur()
+
+    assert events == ["terminate", "kill", "wait_after_kill"]
+    assert llm._linux_process is None
+    assert not pid_path.exists()
+
+
+def test_baslat_cleans_up_orphaned_llama_server_on_port(monkeypatch, tmp_path):
+    """If an orphaned llama-server holds the port with no matching PID file, baslat() stops it and recovers."""
+    if llm.os.name == "nt":
+        pytest.skip("Linux/Colab orphaned llama-server test")
+    model_file = tmp_path / "model.gguf"
+    model_file.write_bytes(b"gguf")
+    pid_path = tmp_path / "llama.pid"
+    log_path = tmp_path / "llama.log"
+
+    monkeypatch.setattr(llm, "MODEL_PATH", str(model_file))
+    monkeypatch.setattr(llm, "MULTIMODAL_ENABLED", False)
+    monkeypatch.setattr(llm, "PID_PATH", str(pid_path))
+    monkeypatch.setattr(llm, "LOG_PATH", str(log_path))
+    monkeypatch.setattr(llm, "LLAMA_SERVER", "/usr/local/bin/llama-server")
+    monkeypatch.setattr(llm, "model_dogrula", lambda: None)
+    monkeypatch.setattr(llm, "_gpu_backend_dogrula", lambda iptal=None: None)
+    monkeypatch.setattr(llm, "_dosyalari_isit", lambda iptal=None: 0)
+    monkeypatch.setattr(llm, "_saglik", lambda saniye=3: None)
+    monkeypatch.setattr(llm, "_linux_llama_command", lambda pid: ["/opt/llama/llama-server", "--port", "8191"])
+
+    state = {"orphan_alive": True, "stopped": 0, "started": 0}
+
+    def _fake_port_sahibi():
+        return 818181 if state["orphan_alive"] else None
+
+    def _fake_durdur():
+        state["stopped"] += 1
+        state["orphan_alive"] = False
+        try:
+            pid_path.unlink()
+        except OSError:
+            pass
+
+    class _FakeProc:
+        pid = 828282
+
+        def poll(self):
+            return None
+
+    def _fake_popen(*args, **kwargs):
+        state["started"] += 1
+        return _FakeProc()
+
+    monkeypatch.setattr(llm, "_port_sahibi", _fake_port_sahibi)
+    monkeypatch.setattr(llm, "durdur", _fake_durdur)
+    monkeypatch.setattr(llm.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(llm, "_hazir_bekle", lambda pid, baslama, iptal=None: 15)
+
+    ms = llm.baslat()
+
+    assert ms == 15
+    assert state["stopped"] == 1
+    assert state["started"] == 1
+

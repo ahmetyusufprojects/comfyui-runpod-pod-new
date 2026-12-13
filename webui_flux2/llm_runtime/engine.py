@@ -981,14 +981,20 @@ def baslat(*, gpu_hazirla=None, iptal=None):
     sahibi = _port_sahibi()
     if sahibi is not None:
         if sahibi != pid:
-            raise LLMHatasi("port %d başka bir süreçte (%d); o süreç kapatılmalı"
-                            % (PORT, sahibi), "surec")
-        _calisan_ctx = _pid_ctx_oku()
-        kalan = _hazir_bekle(sahibi, baslama, iptal)
-        if kalan is not None:
-            _llm_dbg(f"baslat_port_sahibi_bekle_bitis ms={int((time.monotonic()-baslama)*1000)}")
-            return kalan
-        durdur()
+            if os.name != "nt" and "llama-server" in os.path.basename(
+                    (_linux_llama_command(sahibi) or [""])[0]):
+                _pid_yaz(sahibi, _pid_ctx_oku())
+                durdur()
+            else:
+                raise LLMHatasi("port %d başka bir süreçte (%d); o süreç kapatılmalı"
+                                % (PORT, sahibi), "surec")
+        else:
+            _calisan_ctx = _pid_ctx_oku()
+            kalan = _hazir_bekle(sahibi, baslama, iptal)
+            if kalan is not None:
+                _llm_dbg(f"baslat_port_sahibi_bekle_bitis ms={int((time.monotonic()-baslama)*1000)}")
+                return kalan
+            durdur()
 
     try:
         os.remove(PID_PATH)
@@ -1125,13 +1131,26 @@ def _log_sonu(n):
 
 
 def durdur():
-    global _calisan_ctx, _calisan_profile, _calisan_signature
+    global _calisan_ctx, _calisan_profile, _calisan_signature, _linux_process
     pid = _pid_oku()
+    if os.name != "nt" and not _surec_yasiyor(pid):
+        port_pid = _port_sahibi()
+        if port_pid and "llama-server" in os.path.basename(
+                (_linux_llama_command(port_pid) or [""])[0]):
+            pid = port_pid
     if os.name != "nt" and _surec_yasiyor(pid):
         try:
             if _linux_process is not None and _linux_process.pid == pid:
                 _linux_process.terminate()
-                _linux_process.wait(timeout=5)
+                try:
+                    _linux_process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    _linux_process.kill()
+                    try:
+                        _linux_process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                _linux_process = None
             elif _gpu_sureci_mi(pid) or "llama-server" in os.path.basename(
                     (_linux_llama_command(pid) or [""])[0]):
                 os.kill(pid, 15)
@@ -1141,9 +1160,9 @@ def durdur():
                     time.sleep(0.5)
                 if _surec_yasiyor(pid):
                     os.kill(pid, 9)
-        except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
+        except (ProcessLookupError, PermissionError, OSError):
             pass
-    if pid is not None and _surec_yasiyor(pid):
+    if os.name == "nt" and pid is not None and _surec_yasiyor(pid):
         try:
             subprocess.Popen(["taskkill", "/PID", str(pid), "/T"],
                              creationflags=subprocess.CREATE_NO_WINDOW,
