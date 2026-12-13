@@ -15,6 +15,52 @@ def _torch_cuda_wheel(driver_version):
     return "cu130" if branch >= 580 else "cu126"
 
 
+def _comfy_kitchen_cuda_ext(venv_dir):
+    """Locate comfy-kitchen's compiled CUDA extension inside comfy-venv."""
+    from pathlib import Path as _Path
+
+    matches = sorted(_Path(venv_dir).glob(
+        "lib/python*/site-packages/comfy_kitchen/backends/cuda/_C*.so"))
+    return matches[0] if matches else None
+
+
+def _disable_incompatible_comfy_kitchen_cuda(cuda_wheel):
+    """Rename the CUDA 13.0-built comfy-kitchen ext unless torch is cu130.
+
+    comfy-kitchen 0.2.37's Sage int8_attention ignores ComfyUI's cu130
+    registry gate and reports available on cu126 installs, so its kernel
+    dies on pre-580 drivers with 'CUDA driver version is insufficient
+    for CUDA runtime version'. Without the .so, is_available() is False
+    and ComfyUI falls back to optimized SDPA.
+    """
+    if cuda_wheel == "cu130":
+        return False
+    ext = _comfy_kitchen_cuda_ext(_ctx.ROOT / "comfy-venv")
+    if ext is None or not ext.is_file():
+        return False
+    ext.rename(ext.with_name(ext.name + ".disabled"))
+    print(f"[pod-setup] comfy-kitchen CUDA eklentisi devre dışı: {cuda_wheel} "
+          "(Sage int8 CUDA 13.0 sürücüsü istiyor)", flush=True)
+    return True
+
+
+def _reconcile_comfy_kitchen_cuda():
+    """Re-apply the driver-based ext policy before every ComfyUI launch.
+
+    Existing pods keep their comfy-venv across app updates and
+    _install_comfy is skipped via the .pod-ready marker, so the fix
+    has to land here to reach running pods without a reset.
+    """
+    try:
+        driver = _ctx.subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            text=True, timeout=10).splitlines()[0].strip()
+        cuda_wheel = _torch_cuda_wheel(driver)
+    except (OSError, ValueError, IndexError, _ctx.subprocess.SubprocessError):
+        cuda_wheel = "cu126"
+    return _disable_incompatible_comfy_kitchen_cuda(cuda_wheel)
+
+
 def start(group):
     if not isinstance(group, str) or group not in _ctx.CATALOG:
         raise ValueError("Bilinmeyen model grubu.")
@@ -490,7 +536,9 @@ def _install_comfy(cancel):
             text=True, timeout=10).splitlines()[0].strip()
         # PyTorch 2.11 has no cu124 wheels. cu126 stays in CUDA 12.x and can
         # run on 12.4-capable drivers via NVIDIA minor-version compatibility;
-        # ComfyUI disables its CUDA comfy-kitchen backend below cu130.
+        # ComfyUI disables its CUDA comfy-kitchen backend below cu130, and
+        # comfy-kitchen's Sage ext is CUDA 13.0-built too, so it is renamed
+        # away below cu130 (see _disable_incompatible_comfy_kitchen_cuda).
         cuda_wheel = _torch_cuda_wheel(driver)
     except (OSError, ValueError, IndexError, _ctx.subprocess.SubprocessError):
         cuda_wheel = "cu126"
@@ -504,6 +552,7 @@ def _install_comfy(cancel):
     _ctx._command(pip + ["-r", str(_ctx.COMFY / "requirements.txt"), "transformers>=4.50.3,<5",
                     "huggingface-hub<1"], "ComfyUI bağımlılıkları", cancel=cancel)
     stage_done("ComfyUI Python paketleri", before)
+    _disable_incompatible_comfy_kitchen_cuda(cuda_wheel)
     marker.write_text(_ctx.COMFY_REF)
     stage_done("Toplam ComfyUI hazırlığı", start)
 
@@ -521,6 +570,7 @@ def _gpu_memory():
 def _launch_comfy():
     if _ctx._comfy_process is not None and _ctx._comfy_process.poll() is None:
         return
+    _reconcile_comfy_kitchen_cuda()
     vram = _ctx._gpu_memory()
     args = ["--reserve-vram", "1" if vram < 24576 else "1.5"]
     if vram < 12288:
