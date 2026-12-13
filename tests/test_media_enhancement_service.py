@@ -55,6 +55,22 @@ def test_every_service_operation_takes_runtime_explicitly():
                for function in FUNCTIONS)
 
 
+def test_internal_service_calls_pass_runtime_explicitly():
+    import ast
+
+    source = (WEBUI_ROOT / "services" / "media_enhancement.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    defined = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        if node.func.id not in defined:
+            continue
+        assert node.args and isinstance(node.args[0], ast.Name) \
+            and node.args[0].id == "runtime", \
+            f"{node.func.id} çağrısı runtime geçmeden satır {node.lineno}"
+
+
 def test_file_warming_reads_only_the_supplied_synthetic_file(tmp_path):
     source = tmp_path / "synthetic-weights.bin"
     source.write_bytes(b"synthetic model bytes")

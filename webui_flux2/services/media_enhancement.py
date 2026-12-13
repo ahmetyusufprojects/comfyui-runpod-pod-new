@@ -278,7 +278,7 @@ def _medyayi_iyilestir(runtime, job):
             input_dir = runtime.os.path.join(runtime.COMFY_KOK, "input")
             runtime.os.makedirs(input_dir, exist_ok=True)
             temp_root = runtime.tempfile.mkdtemp(prefix="webui_enhance_", dir=input_dir)
-            src_w, src_h, src_fps, duration = _iyilestirme_ffprobe(selected["path"])
+            src_w, src_h, src_fps, duration = _iyilestirme_ffprobe(runtime, selected["path"])
             if not src_w or not src_h or src_fps <= 0:
                 raise RuntimeError("Video ölçüleri veya kare hızı okunamadı.")
             if duration > 120:
