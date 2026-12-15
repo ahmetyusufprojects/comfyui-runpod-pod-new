@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(os.environ.get('POD_RUNTIME_ROOT', '/opt/runtime')) / 'app-update'
-REPO = 'ahmetyusufprojects/comfyui-runpod-pod'
+REPO = 'ahmetyusufprojects/comfyui-runpod-pod-new'
 BRANCH = 'runpod%2Fgallery-first'
 CHANNELS = ('stable', 'beta')
 _CHANNEL_CACHE = None

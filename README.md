@@ -16,7 +16,7 @@ Eski, tam işlevli arayüz varsayılan olarak açılır. React/TypeScript arayü
 
 ## İmaj ve sürüm etiketleri
 
-GitHub Actions, `.github/workflows/gallery-image.yml` ile Linux imajını uzakta derler. Docker build aşamasında Node 24 ile React/TypeScript arayüzünü sınar ve üretim paketini çıkarır; Python API sözleşmeleri ve sentetik container açılışı da denetlenir. Başarılı yayında `ghcr.io/ahmetyusufprojects/comfyui-runpod-pod:gallery-<commit>` ve `:latest`, `:beta` etiketleri üretilir. `:stable` yalnızca açık promosyonla/`docker/stable-image.txt` değişikliğiyle güncellenir; yeni imaj mevcut Pod’u veya RunPod şablonunu kendiliğinden değiştirmez.
+GitHub Actions, `.github/workflows/gallery-image.yml` ile Linux imajını uzakta derler. Docker build aşamasında Node 24 ile React/TypeScript arayüzünü sınar ve üretim paketini çıkarır; Python API sözleşmeleri ve sentetik container açılışı da denetlenir. Başarılı yayında `ghcr.io/ahmetyusufprojects/comfyui-runpod-pod-new:gallery-<commit>` ve `:latest`, `:beta` etiketleri üretilir. `:stable` yalnızca açık promosyonla/`docker/stable-image.txt` değişikliğiyle güncellenir; yeni imaj mevcut Pod’u veya RunPod şablonunu kendiliğinden değiştirmez.
 
 Güncel dağıtım dalı `runpod/gallery-first`’tir. `pod-launch.py` varsayılan olarak beta kanalını ve en fazla 0,32 USD/saat GPU bütçesini seçer; kararlı kanal açıkça seçilmelidir. İmaj şablonları ayrıca etiketlenir. Secrets yalnız RunPod/GitHub ayarlarından sağlanır; değerleri kaynak koda veya loglara koymayın.
 

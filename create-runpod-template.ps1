@@ -17,7 +17,7 @@ Models and user data use ephemeral container storage by default. Pass -VolumeInG
 when persistent user data is required.
 "@
 $envJson = '{\"WEBUI_DATA_ROOT\":\"/workspace/user-data\",\"MODEL_ROOT\":\"/models\",\"SKIP_MODEL_DOWNLOAD\":\"' + $SkipModelDownload + '\"}'
-$bootstrap = 'bash,-lc,wget -qO- https://raw.githubusercontent.com/ahmetyusufprojects/comfyui-runpod-pod/main/docker/bootstrap-runpod.sh | bash'
+$bootstrap = 'bash,-lc,wget -qO- https://raw.githubusercontent.com/ahmetyusufprojects/comfyui-runpod-pod-new/main/docker/bootstrap-runpod.sh | bash'
 $templateArgs = @(
     "template", "create",
     "--name", "comfyui-runpod-worker-no-volume-v6",

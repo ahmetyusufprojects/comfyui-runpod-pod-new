@@ -14,7 +14,7 @@ import webbrowser
 from pathlib import Path
 
 API = "https://api.runpod.io/v2"
-REPO = "ahmetyusufprojects/comfyui-runpod-pod"
+REPO = "ahmetyusufprojects/comfyui-runpod-pod-new"
 FLEX = "cmw3pwboc000008jp5i0j6vi8"
 NAME = "gallery-webui"
 DATA_PATH = "/opt/runtime/user-data"
