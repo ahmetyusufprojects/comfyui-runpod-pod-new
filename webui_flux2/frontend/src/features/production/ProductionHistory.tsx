@@ -128,7 +128,7 @@ export function ProductionHistory({ api, open, onClose, onSelect }: Props) {
   }, [finishPointerResize, moveResize]);
 
   const beginResize = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (window.matchMedia("(max-width: 780px)").matches) return;
+    if (typeof window.matchMedia === "function" && window.matchMedia("(max-width: 780px)").matches) return;
     event.preventDefault();
     resizingRef.current = true;
     pointerIdRef.current = event.pointerId;

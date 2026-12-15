@@ -95,7 +95,7 @@ export function PromptLibrary({ api }: Props) {
 
   const selectEntry = (key: string) => {
     setSelectedKey(key);
-    if (window.matchMedia("(max-width: 780px)").matches) setListOpen(false);
+    if (typeof window.matchMedia === "function" && window.matchMedia("(max-width: 780px)").matches) setListOpen(false);
   };
 
   return <main className="prompt-library-page">
