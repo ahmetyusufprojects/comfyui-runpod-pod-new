@@ -7,6 +7,7 @@ let systemSettingsLoaded = false, systemSettingsData = null;
 let backupUploadToken = null, backupUploadKey = null;
 let selectedR2Backup = null, r2ListBusy = false, r2UploadToken = null, r2UploadKey = null;
 let selectedVolumeBackup = null, volumeListBusy = false, volumeEnabledState = false;
+let logsFollow = true, logsLoaded = false;
 
 async function api(path, options={}) {
   const response = await fetch(path, {cache:'no-store', credentials:'same-origin', ...options});
@@ -782,11 +783,33 @@ $('loraForm').addEventListener('submit',async event=>{
     $('loraName').value=''; $('loraLink').value=''; drawSystemSettings(data); $('loraFormStatus').textContent='LoRA eklendi. Kurulum listesinden indirebilirsin.';
   }catch(error){$('loraFormStatus').textContent=error.message;}
 });
-async function loadLogs() {
+function logsAtBottom() {
+  const el=document.documentElement;
+  return el.scrollHeight-(el.scrollTop+el.clientHeight)<120;
+}
+function updateLogsBottomButton() {
+  const button=$('logsBottom');
+  if(button) button.hidden=logsFollow||!logsLoaded;
+}
+function scrollLogsToBottom() {
+  logsFollow=true;
+  window.scrollTo(0,document.documentElement.scrollHeight);
+  updateLogsBottomButton();
+}
+async function loadLogs(manual=false) {
   if(logBusy||!currentUser) return; logBusy=true;
-  $('logs').textContent='Loglar alınıyor…';
-  try { const params=new URLSearchParams({kaynak:$('logSource').value,satir:'200'}); const data=await api('/api/log?'+params); $('logs').textContent=data.satirlar?.join('\n')||'Bu kaynakta gösterilecek log yok.'; $('logs').scrollTop=$('logs').scrollHeight; }
-  catch(error) { $('logs').textContent='Loglar alınamadı: '+error.message; }
+  if(manual) logsFollow=true;
+  try {
+    const params=new URLSearchParams({kaynak:$('logSource').value,satir:'200'});
+    const data=await api('/api/log?'+params);
+    const text=data.satirlar?.join('\n')||'Bu kaynakta gösterilecek log yok.';
+    const box=$('logs');
+    if(box.textContent!==text) box.textContent=text; // yenilemede kutuyu silip yeniden açma
+    logsLoaded=true;
+    if(logsFollow) window.scrollTo(0,document.documentElement.scrollHeight);
+    updateLogsBottomButton();
+  }
+  catch(error) { if(!logsLoaded) $('logs').textContent='Loglar alınamadı: '+error.message; }
   finally { logBusy=false; }
 }
 $('loginForm').addEventListener('submit',async event=>{
@@ -839,8 +862,14 @@ $('restartApp').addEventListener('click',async()=>{
   }catch(error){status.textContent=error.message;}
   finally{button.disabled=false;}
 });
-$('loadLogs').addEventListener('click',loadLogs);
-$('logSource').addEventListener('change',loadLogs);
+$('loadLogs').addEventListener('click',()=>loadLogs(true));
+$('logSource').addEventListener('change',()=>loadLogs(true));
+$('logsBottom').addEventListener('click',()=>{scrollLogsToBottom();loadLogs(true);});
+window.addEventListener('scroll',()=>{
+  if(!logsLoaded) return;
+  logsFollow=logsAtBottom();
+  updateLogsBottomButton();
+},{passive:true});
 setInterval(refresh,2200);
 setInterval(()=>{if(currentUser&&!$('dashboard').hidden) loadLogs();},8000);
 refresh();
