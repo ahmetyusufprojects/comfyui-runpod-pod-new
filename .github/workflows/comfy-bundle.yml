@@ -1,0 +1,87 @@
+name: ComfyUI portable bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      tiers:
+        description: Space-separated CUDA tiers to build
+        required: false
+        type: string
+        default: "cu126 cu128 cu130"
+      upload:
+        description: Upload bundles + manifest to the HuggingFace dataset
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  tiers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.parse.outputs.matrix }}
+    steps:
+      - id: parse
+        env:
+          TIERS_INPUT: ${{ inputs.tiers }}
+        run: |
+          set -eu
+          python3 - "$TIERS_INPUT" <<'PY'
+          import json, os, sys
+          tiers = [t for t in sys.argv[1].split() if t in ("cu126", "cu128", "cu130")]
+          if not tiers:
+              raise SystemExit(f"no valid tiers in input: {sys.argv[1]!r}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("matrix=" + json.dumps({"tier": tiers}) + "\n")
+          PY
+
+  build:
+    needs: tiers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.tiers.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install uv and zstd
+        run: |
+          set -eu
+          sudo apt-get update -y
+          sudo apt-get install -y zstd
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build bundle (${{ matrix.tier }})
+        run: |
+          set -eu
+          bash -n docker/build-comfy-bundle.sh
+          docker/build-comfy-bundle.sh "${{ matrix.tier }}" bundles-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comfy-bundle-${{ matrix.tier }}
+          path: bundles-out/*
+          if-no-files-found: error
+
+  upload:
+    needs: build
+    if: ${{ inputs.upload }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: comfy-bundle-*
+          path: bundles-in
+          merge-multiple: true
+      - name: Upload bundles and manifest to HuggingFace
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          POD_COMFY_BUNDLE_REPO: ${{ vars.POD_COMFY_BUNDLE_REPO }}
+        run: |
+          set -eu
+          python3 -m pip install --disable-pip-version-check huggingface_hub
+          python3 scripts/upload-comfy-bundle.py bundles-in

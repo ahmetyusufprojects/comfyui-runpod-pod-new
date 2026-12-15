@@ -531,6 +531,260 @@ def _command(args, label, *, cwd=None, cancel=None, timeout=1800, progress=None)
                     _ctx._active_process = None
 
 
+_COMFY_BUNDLE_REPO_DEFAULT = "ahhmet0678/comfyui-linux-portable"
+_COMFY_BUNDLE_TIERS = ("cu126", "cu128", "cu130")
+
+
+def _bundle_env(name):
+    environ = getattr(getattr(_ctx, "os", None), "environ", None) or {}
+    return environ.get(name, "") or ""
+
+
+def _comfy_bundle_enabled():
+    return _bundle_env("POD_COMFY_BUNDLE").lower() not in ("0", "false", "no", "off")
+
+
+def _comfy_bundle_repo():
+    return _bundle_env("POD_COMFY_BUNDLE_REPO") or _COMFY_BUNDLE_REPO_DEFAULT
+
+
+def _comfy_bundle_manifest_url(repo=None):
+    repo = repo or _comfy_bundle_repo()
+    return f"https://huggingface.co/datasets/{repo}/resolve/main/manifest.json"
+
+
+def _bundle_log(message):
+    """Best-effort progress line; bundle problems must never break fallback."""
+    try:
+        print(f"[pod-setup] comfy bundle: {message}", flush=True)
+    except Exception:
+        pass
+    try:
+        root = _ctx.ROOT
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / "setup.log").open("a", encoding="utf-8") as log:
+            log.write(f"[comfy-bundle] {message}\n")
+    except Exception:
+        pass
+
+
+def _select_comfy_bundle(manifest, tier, comfy_ref):
+    """Pure: manifest entry for tier, only when comfy_ref matches exactly."""
+    if tier not in _COMFY_BUNDLE_TIERS or not isinstance(manifest, dict):
+        return None
+    if manifest.get("comfy_ref") != comfy_ref:
+        return None
+    bundles = manifest.get("bundles")
+    if not isinstance(bundles, dict):
+        return None
+    entry = bundles.get(tier)
+    if not isinstance(entry, dict) or not entry.get("file"):
+        return None
+    if entry.get("tier") not in (None, tier):
+        return None
+    return {
+        "file": entry["file"],
+        "tier": tier,
+        "sha256": entry.get("sha256"),
+        "size": entry.get("size"),
+    }
+
+
+def _comfy_bundle_plan(manifest, tier, comfy_ref, override_url=None, repo=None):
+    """Pure: {url, sha256, size, tier, file} for the bundle, or None (skip)."""
+    if tier not in _COMFY_BUNDLE_TIERS:
+        return None
+    if override_url:
+        name = override_url.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+        return {"url": override_url, "sha256": None, "size": None,
+                "tier": tier, "file": name or f"comfy-portable-{tier}.tar.zst"}
+    entry = _select_comfy_bundle(manifest, tier, comfy_ref)
+    if entry is None:
+        return None
+    repo = repo or _comfy_bundle_repo()
+    path = entry["file"]
+    if path.startswith(("http://", "https://")):
+        url = path
+    else:
+        quoted = "/".join(_ctx.urllib.parse.quote(part)
+                          if getattr(_ctx, "urllib", None) else part
+                          for part in str(path).split("/"))
+        url = f"https://huggingface.co/datasets/{repo}/resolve/main/{quoted}"
+    name = str(path).rstrip("/").rsplit("/", 1)[-1]
+    return {"url": url, "sha256": entry.get("sha256"), "size": entry.get("size"),
+            "tier": tier, "file": name}
+
+
+def _tar_member_is_safe(name):
+    """Pure path-traversal guard for tar member names."""
+    if not name or name.startswith(("/", "\\")):
+        return False
+    parts = [part for part in str(name).replace("\\", "/").split("/") if part not in ("", ".")]
+    return bool(parts) and ".." not in parts
+
+
+def _tar_members_are_safe(names):
+    return all(_tar_member_is_safe(name) for name in names)
+
+
+def _fetch_comfy_bundle_manifest(repo=None):
+    url = _comfy_bundle_manifest_url(repo)
+    request = _ctx.urllib.request.Request(
+        url, headers={"User-Agent": "RunPod-WebUI comfy-bundle"})
+    with _ctx.urllib.request.urlopen(request, timeout=20) as response:
+        return _ctx.json.loads(response.read().decode("utf-8"))
+
+
+def _resolve_comfy_bundle(desired_wheel):
+    override = _bundle_env("POD_COMFY_BUNDLE_URL")
+    if override:
+        plan = _comfy_bundle_plan(None, desired_wheel, getattr(_ctx, "COMFY_REF", ""),
+                                  override_url=override)
+        if plan is not None and _bundle_env("POD_COMFY_BUNDLE_SHA256"):
+            plan["sha256"] = _bundle_env("POD_COMFY_BUNDLE_SHA256")
+        return plan
+    manifest = _fetch_comfy_bundle_manifest()
+    return _comfy_bundle_plan(manifest, desired_wheel, _ctx.COMFY_REF)
+
+
+def _bundle_sha256_ok(path, expected):
+    if not expected or not path.is_file():
+        return False
+    with path.open("rb") as stream:
+        try:
+            digest = _ctx.hashlib.file_digest(stream, "sha256", _bufsize=8 * 1024 * 1024)
+        except TypeError:
+            stream.seek(0)
+            digest = _ctx.hashlib.file_digest(stream, "sha256")
+    return digest.hexdigest() == expected.lower()
+
+
+def _download_comfy_bundle(plan, cancel):
+    """Resumable download (aria2c like the model downloader, else curl)."""
+    cache = _ctx.ROOT / "comfy-bundle-cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    dest = cache / plan["file"]
+    if plan.get("sha256") and _bundle_sha256_ok(dest, plan["sha256"]):
+        return dest
+    url = plan["url"]
+    _bundle_log(f"indiriliyor: {plan['file']}")
+    progress = {"group": getattr(_ctx, "_active", "") or "comfy",
+                "name": plan["file"], "path": str(dest),
+                "total": plan.get("size"), "stage": "ComfyUI paketi indiriliyor"}
+    if _ctx.shutil.which("aria2c"):
+        cmd = ["aria2c", "-x16", "-s16", "-k8M", "--continue=true", "--max-tries=6",
+               "--retry-wait=5", "--timeout=30", "--connect-timeout=15",
+               "--file-allocation=none", "--auto-file-renaming=false",
+               "--allow-overwrite=false", "-d", str(dest.parent), "-o", dest.name]
+        if plan.get("sha256"):
+            cmd.append("--checksum=sha-256=" + plan["sha256"])
+        token = _bundle_env("HF_TOKEN") or _bundle_env("HUGGING_FACE_HUB_TOKEN")
+        if token:
+            cmd.append("--header=Authorization: Bearer " + token)
+        cmd.append(url)
+    else:
+        cmd = ["curl", "--fail", "--location", "--retry", "3", "--retry-all-errors",
+               "--connect-timeout", "30", "-C", "-", "-o", str(dest), url]
+    _ctx._command(cmd, "ComfyUI paketi", cancel=cancel, timeout=3600, progress=progress)
+    if plan.get("sha256") and not _bundle_sha256_ok(dest, plan["sha256"]):
+        dest.unlink(missing_ok=True)
+        raise RuntimeError("ComfyUI paketi bütünlüğü doğrulanamadı (sha256).")
+    return dest
+
+
+def _extract_comfy_bundle(archive, dest, cancel):
+    """Extract into dest; tar CLI preferred (cancellable), members guarded."""
+    dest = _ctx.Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    is_zst = str(archive).endswith(".zst")
+    tar = _ctx.shutil.which("tar")
+    if tar:
+        list_cmd = [tar] + (["--zstd"] if is_zst else []) + ["-tf", str(archive)]
+        result = _ctx.subprocess.run(list_cmd, capture_output=True, text=True, timeout=600)
+        if result.returncode:
+            raise RuntimeError("ComfyUI paketi listelenemedi.")
+        if not _tar_members_are_safe(result.stdout.splitlines()):
+            raise RuntimeError("ComfyUI paketinde güvensiz yol var.")
+        extract_cmd = [tar] + (["--zstd"] if is_zst else []) + \
+            ["-xf", str(archive), "-C", str(dest)]
+        _ctx._command(extract_cmd, "ComfyUI paketi açılıyor", cancel=cancel, timeout=1800)
+        return
+    if is_zst:
+        raise RuntimeError("tar/zstd bulunamadı; .tar.zst açılamıyor.")
+    with _ctx.tarfile.open(archive) as package:
+        for member in package.getmembers():
+            if cancel is not None and cancel.is_set():
+                raise DownloadCancelled("ComfyUI paketi iptal edildi.")
+            if not _tar_member_is_safe(member.name):
+                raise RuntimeError("ComfyUI paketinde güvensiz yol var.")
+        try:
+            package.extractall(dest, filter="data")
+        except TypeError:
+            package.extractall(dest)
+
+
+def _try_install_comfy_bundle(cancel, desired_wheel):
+    """Fast path: download+extract the prebuilt tier bundle. True when the
+    marker is written; False (after logging) means caller falls back to the
+    clone+uv path unchanged. Cancellation always propagates."""
+    if not _comfy_bundle_enabled():
+        return False
+    extracted = False
+    models_target = None
+    try:
+        plan = _resolve_comfy_bundle(desired_wheel)
+        if plan is None:
+            _bundle_log(f"{desired_wheel} için uygun paket yok; klasik kuruluma geçiliyor.")
+            return False
+        _bundle_log(f"paket bulunuyor: {plan['file']} ({desired_wheel})")
+        if cancel is not None and cancel.is_set():
+            raise DownloadCancelled("ComfyUI hazırlığı iptal edildi.")
+        archive = _download_comfy_bundle(plan, cancel)
+        env_dir = _ctx.ROOT / "comfy-venv"
+        models_link = _ctx.COMFY / "models"
+        if models_link.is_symlink():
+            models_target = _ctx.os.readlink(models_link)
+        if env_dir.exists():
+            _ctx.shutil.rmtree(env_dir)
+        extracted = True
+        _extract_comfy_bundle(archive, _ctx.COMFY.parent, cancel)
+        if models_target is not None:
+            if models_link.is_symlink() or models_link.is_file():
+                models_link.unlink()
+            elif models_link.is_dir():
+                _ctx.shutil.rmtree(models_link)
+            models_link.symlink_to(models_target)
+        if not (_ctx.COMFY / "main.py").is_file() or not (env_dir / "bin/python").is_file():
+            raise RuntimeError("Paket beklenen ComfyUI/comfy-venv düzenini içermiyor.")
+        if not _torch_smoke(env_dir / "bin/python"):
+            raise RuntimeError("Paket torch CUDA duman testi başarısız oldu.")
+        _disable_incompatible_comfy_kitchen_cuda(desired_wheel)
+        (_ctx.COMFY / ".pod-ready").write_text(f"{_ctx.COMFY_REF}|{desired_wheel}")
+        _bundle_log(f"paket kuruldu: {plan['file']}")
+        return True
+    except DownloadCancelled:
+        raise
+    except Exception as exc:
+        _bundle_log(f"paket yolu başarısız ({type(exc).__name__}: {exc}); "
+                    "klasik kuruluma geçiliyor.")
+        if extracted:
+            # Remove the partial extraction so the clone path's git checkout
+            # cannot collide with untracked files; keep a models symlink.
+            try:
+                if models_target is not None and models_link.is_symlink():
+                    models_link.unlink()
+                if _ctx.COMFY.exists():
+                    _ctx.shutil.rmtree(_ctx.COMFY)
+                if (_ctx.ROOT / "comfy-venv").exists():
+                    _ctx.shutil.rmtree(_ctx.ROOT / "comfy-venv")
+                if models_target is not None:
+                    _ctx.COMFY.mkdir(parents=True, exist_ok=True)
+                    (_ctx.COMFY / "models").symlink_to(models_target)
+            except Exception:
+                pass
+        return False
+
+
 def _install_comfy(cancel):
     marker = _ctx.COMFY / ".pod-ready"
     # The marker records the torch wheel that passed the CUDA smoke test.
@@ -539,6 +793,8 @@ def _install_comfy(cancel):
     # an incompatible torch build.
     desired_wheel = _torch_cuda_wheel()
     if marker.exists() and marker.read_text().strip() == f"{_ctx.COMFY_REF}|{desired_wheel}":
+        return
+    if _try_install_comfy_bundle(cancel, desired_wheel):
         return
     _ctx.COMFY.mkdir(parents=True, exist_ok=True)
     start = _ctx.time.monotonic()

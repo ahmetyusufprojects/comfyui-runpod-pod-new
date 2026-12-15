@@ -79,3 +79,10 @@ webui_flux2/
 ```
 
 Kademeli geçişin ADR’leri `docs/decisions/` içindedir.
+
+### ComfyUI portable paketleri (bundle)
+
+- `docker/build-comfy-bundle.sh <cu126|cu128|cu130> <çıktı>` her CUDA kademesi için tek tarball üretir: `webui_flux2/pod_setup.py` içindeki `COMFY_REF`'te ComfyUI kaynağı + hazır `comfy-venv` (tier PyTorch indeksi, `installer.py` ile aynı sürümler). Çıktı `comfy-portable-<tier>-<ref12>.tar.zst` (+`.sha256`); içinde tam olarak `ComfyUI/` ve `comfy-venv/` üst dizinleri vardır.
+- Paketler HuggingFace dataset'inde tutulur: `POD_COMFY_BUNDLE_REPO` (varsayılan `ahhmet0678/comfyui-linux-portable`), düzen `bundles/<tier>/<dosya>` ve kökte `manifest.json` (`{schema, comfy_ref, updated_at, bundles}`). `scripts/upload-comfy-bundle.py` (HF_TOKEN gerekir; `--dry-run` ağsız planı basar) yükler ve manifesti birleştirir.
+- Pod ilk kurulumunda `installer.py:_try_install_comfy_bundle`, sürücüye uyan kademeyi seçer, manifesti çeker, yalnız `comfy_ref == COMFY_REF` ise paketi aria2/curl ile indirir (sha256 doğrulanır), `ComfyUI` üst dizinine açar, torch duman testini koşar ve `.pod-ready` işaretini yazar. Herhangi bir hata (ağ, uyumsuzluk, açma, duman testi) klasik git-klon + uv yoluna düşürür; iptal her zaman yayılır. Kaçış anahtarları: `POD_COMFY_BUNDLE=0`, doğrudan URL için `POD_COMFY_BUNDLE_URL` (+`POD_COMFY_BUNDLE_SHA256`).
+- Güncelleme: `COMFY_REF`'i yükselt → `.github/workflows/comfy-bundle.yml`'i `upload=true` ile çalıştır (`workflow_dispatch`, tier başına matrix build) → yeni Pod imajını yayımlayıp podu yenile. Eski paket yol olarak kalır; uyumsuz ref asla seçilmez.
