@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-ROUTE_PATHS = frozenset(('/api/ayarlar', '/api/prompt-gecmisi/sil', '/api/prompt-gecmisi/temizle', '/api/prompt-gecmisi/yildiz', '/api/prompt-uret', '/api/sohbet', '/api/sohbet/kaydet', '/api/sohbet/sil', '/api/sohbetler', '/api/sohbetler/temizle'))
+ROUTE_PATHS = frozenset(('/api/ayarlar', '/api/prompt-gecmisi/sil', '/api/prompt-gecmisi/temizle', '/api/prompt-gecmisi/yildiz', '/api/prompt-gecmisi/kaydet', '/api/prompt-uret', '/api/sohbet', '/api/sohbet/kaydet', '/api/sohbet/sil', '/api/sohbetler', '/api/sohbetler/temizle'))
 
 def supports(path, runtime):
     return path in ROUTE_PATHS
@@ -42,6 +42,38 @@ def handle_post(self, parsed, runtime):
         if 'llm_ctx' in req:
             llm_ctx_uygulama = {'istenen': ayar['llm_ctx'], 'uygulandi': False, 'model_yeniden_baslatilacak': False, 'calisan_ctx': None, 'not': 'Bir sonraki LLM işinde uygulanır'}
         self._send(200, runtime.json.dumps({'ayarlar': ayar, 'llm_ctx_uygulama': llm_ctx_uygulama}, ensure_ascii=False))
+        return
+
+    if parsed.path == '/api/prompt-gecmisi/kaydet':
+        kullanici = self._auth_gerekli()
+        if kullanici is None:
+            return
+        if self._kasa_gerekli(kullanici) is None:
+            return
+        req = self._json_oku()
+        if '__hata__' in req:
+            self._send(400, runtime.json.dumps({'hata': req['__hata__']}))
+            return
+        import datetime as _dt
+        import uuid as _uuid
+        kayit = {
+            "id": _uuid.uuid4().hex[:12],
+            "tarih": _dt.datetime.now().isoformat(timespec="seconds"),
+            "mod": req.get("mod") or "fikir", "metin": (req.get("metin") or "")[:2000],
+            "dil": req.get("dil"), "yaraticilik": req.get("yaraticilik"),
+            "uzunluk": req.get("uzunluk"),
+            "gorsel_sayisi": len(req.get("gorseller") or []),
+            "positive": req.get("positive"), "positive_tr": req.get("positive_tr"),
+            "negative": req.get("negative"), "caption_tr": req.get("caption_tr"),
+            "model_prompt_profile": req.get("model_prompt_profile") or "auto",
+            "bbox_mode": bool(req.get("bbox_mode")),
+            "tags": req.get("tags"), "sure_ms": req.get("sure_ms"),
+            "token": req.get("token"), "tok_s": req.get("tok_s"),
+            "prompt_token": req.get("prompt_token"),
+            "yukleme_ms": req.get("yukleme_ms"), "deneme": req.get("deneme"),
+            "ctx": req.get("ctx")}
+        runtime.prompt_gecmisi_yaz(kullanici, kayit)
+        self._send(200, runtime.json.dumps({'kaydedildi': True, 'id': kayit['id']}))
         return
 
     if parsed.path == '/api/prompt-gecmisi/sil':

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ImageFullscreen } from "./ImageFullscreen";
 
 describe("görsel gezinme bölgeleri", () => {
@@ -16,5 +16,18 @@ describe("görsel gezinme bölgeleri", () => {
     expect(onClose).not.toHaveBeenCalled();
     fireEvent.click(dialog, { clientX: 600 });
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("çift tıklama görseli tıklanan noktaya kenetleyerek büyütür/küçültür", () => {
+    cleanup();
+    const onClose = vi.fn();
+    render(<ImageFullscreen src="/ornek.png" onClose={onClose}/>);
+    const dialog = screen.getByRole("dialog");
+    const img = screen.getByAltText("Tam ekran görsel") as HTMLImageElement;
+    fireEvent.doubleClick(dialog, { clientX: 200, clientY: 150 });
+    expect(img.style.transform).toContain("scale(2.5)");
+    fireEvent.doubleClick(dialog, { clientX: 200, clientY: 150 });
+    expect(img.style.transform).toContain("scale(1)");
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

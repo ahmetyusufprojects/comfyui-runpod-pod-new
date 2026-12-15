@@ -1,18 +1,28 @@
-.prompt-library-page { width:min(100%,1440px); margin:0 auto; padding:28px clamp(14px,3vw,34px) 42px; color:#eef1f7; }
-.prompt-library-page__header { display:flex; align-items:flex-end; justify-content:space-between; gap:16px; margin-bottom:20px; }
-.prompt-library-page__header h1 { margin:0 0 5px; font-size:26px; letter-spacing:-.035em; }
-.prompt-library-page__header p:not(.eyebrow) { margin:0; color:#929bad; font-size:12px; }
-.prompt-library-page__header .eyebrow,.prompt-library-detail .eyebrow { margin:0 0 5px; color:#929bad; font-size:9px; letter-spacing:.12em; }
-.prompt-library-page__refresh,.prompt-library-detail__favorite { min-height:34px; display:inline-flex; align-items:center; justify-content:center; gap:7px; padding:0 11px; color:#dce2ed; background:#191f2b; border:1px solid #343d4d; border-radius:8px; cursor:pointer; font-size:11px; }
+.prompt-library-page { width:100%; padding:2px 8px 42px; color:#eef1f7; }
 .prompt-library-page button:focus-visible,.prompt-library-page a:focus-visible { outline:2px solid #aab8ff; outline-offset:2px; }
 .prompt-library-page button:disabled { opacity:.55; cursor:wait; }
 .prompt-library-page__error { padding:10px 12px; color:#ffb0b7; background:#2a181d; border:1px solid #52313a; border-radius:8px; font-size:11px; }
 .prompt-library-page__state,.prompt-library-page__empty { min-height:140px; display:flex; align-items:center; justify-content:center; gap:9px; flex-direction:column; padding:20px; color:#aab3c2; text-align:center; background:#11151d; border:1px solid #252d3a; border-radius:11px; font-size:12px; }
 .prompt-library-page__empty b { color:#e1e6ef; font-size:14px; }
 .prompt-library-page__empty span { color:#8993a5; }
-.prompt-library-page__layout { display:grid; grid-template-columns:minmax(280px, .85fr) minmax(0, 1.6fr); gap:14px; align-items:start; }
-.prompt-library-page__list,.prompt-library-detail { min-width:0; background:#11151d; border:1px solid #252d3a; border-radius:11px; overflow:hidden; }
-.prompt-library-page__list { max-height:calc(100dvh - 150px); overflow-y:auto; }
+
+.prompt-library-page__layout { display:flex; gap:12px; align-items:flex-start; }
+.prompt-library-detail { flex:1; min-width:0; background:#11151d; border:1px solid #252d3a; border-radius:11px; overflow:hidden; }
+
+/* Liste paneli: üstteki Promptlar düğmesiyle açılır (üretim geçmişi paneli deseni). */
+.prompt-library-panel { flex:none; width:min(340px,92vw); min-width:0; display:flex; flex-direction:column; overflow:hidden; background:#11151d; border:1px solid #252d3a; border-radius:11px; }
+.prompt-library-panel[hidden] { display:none; }
+.prompt-library-panel__head { flex:none; display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 12px; border-bottom:1px solid #242b37; }
+.prompt-library-panel__head h2 { margin:0; font-size:13px; letter-spacing:-.01em; }
+.prompt-library-panel__close { display:grid; place-items:center; width:30px; height:30px; flex:none; border:1px solid #303b4b; border-radius:8px; color:#a8b3c2; background:#151c26; cursor:pointer; }
+.prompt-library-panel__search { flex:none; display:flex; align-items:center; gap:6px; margin:9px; padding:0 8px; height:34px; border:1px solid #303b4b; border-radius:8px; color:#8491a5; background:#0d131b; }
+.prompt-library-panel__search input { width:100%; min-width:0; padding:0; border:0; outline:0; color:#e7edf5; background:transparent; font:inherit; font-size:12px; }
+.prompt-library-panel__list { min-height:0; overflow-y:auto; scrollbar-width:thin; scrollbar-color:#53657a transparent; }
+.prompt-library-panel__empty { margin:0; padding:18px 12px; color:#8993a5; font-size:11px; text-align:center; }
+.prompt-library-pages { flex:none; display:flex; align-items:center; justify-content:center; gap:9px; padding:9px; border-top:1px solid #242b37; color:#a5afbf; font-size:11px; }
+.prompt-library-pages button { display:grid; place-items:center; width:30px; height:30px; border:1px solid #303b4b; border-radius:8px; color:#a8b3c2; background:#151c26; cursor:pointer; }
+.prompt-library-scrim { display:none; }
+
 .prompt-library-row { width:100%; min-width:0; display:flex; align-items:center; gap:10px; padding:13px 14px; color:#e4e8ef; background:transparent; border:0; border-bottom:1px solid #242b37; text-align:left; cursor:pointer; }
 .prompt-library-row:last-child { border-bottom:0; }
 .prompt-library-row:hover { background:#171d28; }
@@ -27,6 +37,8 @@
 .prompt-library-detail { padding:18px; }
 .prompt-library-detail__heading { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
 .prompt-library-detail__heading h2 { margin:0; font-size:17px; }
+.prompt-library-detail .eyebrow { margin:0 0 5px; color:#929bad; font-size:9px; letter-spacing:.12em; }
+.prompt-library-detail__favorite { min-height:34px; display:inline-flex; align-items:center; justify-content:center; gap:7px; padding:0 11px; background:#191f2b; border:1px solid #343d4d; border-radius:8px; cursor:pointer; font-size:11px; }
 .prompt-library-detail__prompt { margin:17px 0 0; padding:13px; color:#d1d7e2; background:#0d1118; border:1px solid #252d3a; border-radius:8px; font-size:12px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
 .prompt-library-detail__negative { display:grid; gap:5px; color:#aab3c2; font-size:11px; }
 .prompt-library-detail__stats { display:flex; flex-wrap:wrap; gap:18px; margin:15px 0 19px; color:#8993a5; font-size:10px; }
@@ -37,4 +49,15 @@
 .prompt-library-media__item img { width:100%; height:116px; object-fit:cover; border-radius:5px; background:#171d27; }
 .is-spinning { animation:prompt-library-spin .9s linear infinite; }
 @keyframes prompt-library-spin { to { transform:rotate(360deg); } }
-@media (max-width:760px) { .prompt-library-page__layout { grid-template-columns:minmax(0,1fr); } .prompt-library-page__list { max-height:38dvh; } .prompt-library-detail { padding:14px; } .prompt-library-detail__heading { align-items:center; } }
+
+@media(min-width:781px) {
+  .prompt-library-panel { position:sticky; top:calc(var(--workspace-header-height, 38px) + 2px); height:calc(100dvh - var(--workspace-header-height, 38px) - 56px); }
+}
+@media(max-width:780px) {
+  .prompt-library-panel { position:fixed; z-index:65; inset:0 auto 0 0; height:100dvh; border-radius:0; border-left:0; border-top:0; border-bottom:0; padding-top:var(--workspace-header-height, 38px); transform:translateX(-105%); transition:transform .2s ease; box-shadow:18px 0 50px #0006; }
+  .prompt-library-panel.is-open { transform:none; }
+  .prompt-library-scrim { display:block; position:fixed; z-index:64; inset:0; border:0; background:#05070ac9; opacity:0; pointer-events:none; transition:opacity .18s ease; }
+  .prompt-library-scrim.is-active { opacity:1; pointer-events:auto; }
+  .prompt-library-detail { padding:14px; }
+  .prompt-library-detail__heading { align-items:center; }
+}

@@ -1,3 +1,4 @@
+import { CachedImage } from "../../ui/CachedImage";
 import { useOverlayScrollLock, useSwipeToClose } from "../../ui/overlay";
 import { useWorkspaceActive } from "../../ui/WorkspaceShell";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -99,11 +100,24 @@ export function ProductionHistory({ api, open, onClose, onSelect }: Props) {
     document.body.classList.remove("production-history-resizing");
     persistPanelWidth(Math.min(maxPanelWidth, Math.max(260, Math.round(panelRef.current?.getBoundingClientRect().width ?? panelWidth))));
   }, [maxPanelWidth, panelWidth, persistPanelWidth]);
+  // Genişlik değişkeni: panelin kendisi (katman kipinde en), ızgara kapsayıcısı ve ana
+  // kapsayıcı (masaüstünde iterek açılan sütun eni buradan beslenir).
+  const applyWidthVar = useCallback((width: number) => {
+    const value = `${width}px`;
+    panelRef.current?.style.setProperty("--production-history-width", value);
+    panelRef.current?.parentElement?.style.setProperty("--production-history-width", value);
+    (panelRef.current?.closest(".production-main--workspace") as HTMLElement | null)?.style.setProperty("--production-history-width", value);
+  }, []);
+
   const moveResize = useCallback((event: PointerEvent) => {
     if (!resizingRef.current) return;
     const width = Math.min(maxPanelWidth, Math.max(260, resizeStartRef.current.width + event.clientX - resizeStartRef.current.x));
-    panelRef.current?.style.setProperty("--production-history-width", `${width}px`);
-  }, [maxPanelWidth]);
+    applyWidthVar(width);
+  }, [applyWidthVar, maxPanelWidth]);
+
+  useEffect(() => {
+    applyWidthVar(clampedPanelWidth);
+  }, [applyWidthVar, clampedPanelWidth]);
   const finishPointerResize = useCallback((event: PointerEvent) => finishResize(event), [finishResize]);
 
   useEffect(() => () => {
@@ -207,7 +221,7 @@ export function ProductionHistory({ api, open, onClose, onSelect }: Props) {
     {!loading && !error && items.length > 0 && <div className={`production-history__items${view === "list" ? " is-list" : ""}`}>
       {items.map((item, index) => <article className="production-history__item" key={`${item.kayit ?? "history"}-${item.dosya ?? index}`}>
         <button type="button" className="production-history__select" aria-label={`${item.tur === "video" ? "Videoyu" : "Görseli"} aç`} onClick={() => { onSelect(item); onClose(); }}>
-          <img src={mediaSource(item)} loading="lazy" alt="" onLoad={event => {
+          <CachedImage src={mediaSource(item)} loading="lazy" alt="" onLoad={event => {
             const image = event.currentTarget;
             const ratio = image.naturalWidth && image.naturalHeight ? image.naturalWidth / image.naturalHeight : 1;
             image.closest<HTMLElement>(".production-history__item")?.style.setProperty("--history-image-ratio", String(ratio));

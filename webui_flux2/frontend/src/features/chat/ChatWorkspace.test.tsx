@@ -48,7 +48,7 @@ describe("React sohbet alanı", () => {
     render(<ChatWorkspace api={api}/>);
     const model = await screen.findByLabelText("Sohbet LLM modeli");
     fireEvent.change(model, { target: { value: "llm-b" } });
-    expect(localStorage.getItem("sohbet_llm_model")).toBe("llm-b");
+    expect(sessionStorage.getItem("sohbet_llm_model")).toBe("llm-b");
     expect(estimateContextTokens([{ role: "user", content: "abcd" }])).toBe(49);
     expect(screen.getByRole("progressbar", { name: "Bağlam kullanımı" })).toHaveAttribute("title", expect.stringContaining("Yaklaşık"));
   });

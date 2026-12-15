@@ -8,6 +8,8 @@ import { PromptLibrary } from "../features/prompts/PromptLibrary";
 import { MonitorWorkspace } from "../features/system/MonitorWorkspace";
 import { QueueWorkspace } from "../features/system/QueueWorkspace";
 import { ProductionWorkspace } from "../features/production/ProductionWorkspace";
+import { clearImageCache, purgeBrowserUserData } from "../lib/imageCache";
+import { notify, ToastStack } from "./notify";
 import { PasswordInput } from "./PasswordInput";
 import { CinematicTheme } from "./CinematicTheme";
 import { AdminWorkspace, SettingsWorkspace } from "../features/settings/SettingsWorkspace";
@@ -44,8 +46,8 @@ function MainWorkspace({ api }: { api: ProductionApi }) {
   const [productionPreset, setProductionPreset] = useState<JsonRecord>({});
   const [studioSession, setStudioSession] = useState(0);
   const [referenceFile, setReferenceFile] = useState<File | null>(null);
-  const quickGenerateRef = useRef<((prompt: string, negative: string, files: File[]) => void) | null>(null);
-  const registerQuickGenerate = useCallback((handler: ((prompt: string, negative: string, files: File[]) => void) | null) => { quickGenerateRef.current = handler; }, []);
+  const quickGenerateRef = useRef<((prompt: string, negative: string, files: File[], dims?: { width?: number; height?: number }) => void) | null>(null);
+  const registerQuickGenerate = useCallback((handler: ((prompt: string, negative: string, files: File[], dims?: { width?: number; height?: number }) => void) | null) => { quickGenerateRef.current = handler; }, []);
 
   const checkVault = useCallback(async (sessionUser: SessionUser) => {
     const vault = await api.vault();
@@ -121,9 +123,16 @@ function MainWorkspace({ api }: { api: ProductionApi }) {
     finally { formElement.reset(); }
   };
 
+  // Sayfa kapanırken/donarken bellek görselleri bırakılır (kalıcı depolama yok).
+  useEffect(() => {
+    const onPageHide = () => clearImageCache();
+    window.addEventListener("pagehide", onPageHide);
+    return () => window.removeEventListener("pagehide", onPageHide);
+  }, []);
+
   const lock = async () => {
     setError("");
-    try { await api.post("/api/kasa/kapat", {}); await api.post("/api/cikis", {}); setUser(null); setPhase("login"); }
+    try { await api.post("/api/kasa/kapat", {}); await api.post("/api/cikis", {}); purgeBrowserUserData(); setUser(null); setPhase("login"); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "Kasa kilitlenemedi."); }
   };
 
@@ -154,7 +163,8 @@ function MainWorkspace({ api }: { api: ProductionApi }) {
     setStudioInput(prompt);
     setStudioNegative(negative);
     setStudioEditContext("");
-    quickGenerateRef.current?.(prompt, negative, files);
+    const width = Number(result.width), height = Number(result.height);
+    quickGenerateRef.current?.(prompt, negative, files, width > 0 && height > 0 ? { width, height } : undefined);
     navigate("production");
   };
 
@@ -167,6 +177,11 @@ function MainWorkspace({ api }: { api: ProductionApi }) {
     setStudioSession((value) => value + 1);
     navigate("studio");
   };
+
+  // Hazır aşamadaki genel hatalar üst panelin altında bildirim olarak görünür.
+  useEffect(() => {
+    if (phase === "ready" && error) notify(error);
+  }, [error, phase]);
 
   if (phase !== "ready" || !user) return <AuthScreen phase={phase} error={error} vaultMissing={vaultMissing} vaultRecover={vaultRecover} onSubmit={submitAuth} onRetry={() => void refreshSession()}/>;
 
@@ -181,7 +196,7 @@ function MainWorkspace({ api }: { api: ProductionApi }) {
     {visited.has("monitor") && <div hidden={section !== "monitor"}><MonitorWorkspace api={api} isAdmin={user.role === "admin"}/></div>}
     {visited.has("settings") && <div hidden={section !== "settings"}><SettingsWorkspace api={api} userName={user.name}/></div>}
     {section === "admin" && user.role === "admin" && <AdminWorkspace api={api} />}
-    {error && <div className="workspace-global-error" role="alert">{error}<button onClick={() => setError("")} aria-label="Uyarıyı kapat">×</button></div>}
+    <ToastStack/>
   </WorkspaceShell></>;
 }
 
@@ -200,8 +215,8 @@ function AuthScreen({ phase, error, vaultMissing, vaultRecover, onSubmit, onRetr
     <AuthBrand/>
     {step > 0 ? <div className="auth-steps" aria-label={`Kurulum adımı ${step} / 2`}><span className={step >= 1 ? "is-complete" : ""}/><span className={step >= 2 ? "is-complete" : ""}/><small>{step === 1 ? "1 / 2 · Hesap bilgileri" : "2 / 2 · Kasa güvenliği"}</small></div> : <p className="auth-phase">{login ? "HESABINA GİRİŞ" : vaultRecover ? "KASA KURTARMA" : "ŞİFRELİ ÇALIŞMA ALANI"}</p>}
     <h1>{title}</h1><p className="auth-copy">{copy}</p>
-    {(setup || login) && <label className="auth-field"><span>Kullanıcı adı</span><span className="auth-control"><UserRound size={17} aria-hidden="true"/><input name="username" autoComplete="username" required autoFocus/></span></label>}
-    <label className="auth-field"><span>{vault ? vaultMissing ? "Yeni kasa parolası" : "Kasa parolası" : "Giriş parolası"}</span><PasswordInput name="password" autoComplete={login || (vault && !vaultMissing) ? "current-password" : "new-password"} required minLength={vault && vaultMissing || setup ? 8 : undefined} autoFocus={!setup && !login}/></label>
+    {(setup || login) && <label className="auth-field"><span>Kullanıcı adı</span><span className="auth-control"><UserRound size={17} aria-hidden="true"/><input name="username" autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} required autoFocus onKeyDown={event => { if (event.key === "Tab") { event.preventDefault(); document.getElementById("auth-password")?.focus(); } if (event.key === "Enter") { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }}/></span></label>}
+    <label className="auth-field"><span>{vault ? vaultMissing ? "Yeni kasa parolası" : "Kasa parolası" : "Giriş parolası"}</span><PasswordInput id="auth-password" name="password" autoComplete={login || (vault && !vaultMissing) ? "current-password" : "new-password"} required minLength={vault && vaultMissing || setup ? 8 : undefined} autoFocus={!setup && !login}/></label>
     {(setup || (vault && vaultMissing)) && <label className="auth-field"><span>{vault ? "Kasa parolasını doğrula" : "Giriş parolasını doğrula"}</span><PasswordInput name="password-repeat" autoComplete="new-password" required minLength={8}/></label>}
     {(setup || (vault && vaultMissing)) && <p className="auth-field-hint">En az 8 karakter kullan. Kasa parolanı unutursan şifreli dosyalara erişemezsin.</p>}
     {vault && vaultMissing && <label className="auth-check"><input type="checkbox" name="risk" required/><span>Kasa parolamı kaybetmemem gerektiğini anladım.</span></label>}

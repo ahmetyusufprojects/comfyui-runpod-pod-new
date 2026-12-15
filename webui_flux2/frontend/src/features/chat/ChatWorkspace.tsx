@@ -2,9 +2,10 @@ import { imageClickZone } from "../../ui/imageNavigation";
 import { useOverlayScrollLock, useSwipeToClose } from "../../ui/overlay";
 import { useWorkspaceActive } from "../../ui/WorkspaceShell";
 import { ImageFullscreen } from "../../ui/ImageFullscreen";
+import { notify } from "../../ui/notify";
 import { WorkspaceHeader } from "../../ui/WorkspaceShell";
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from "react";
-import { ArrowUp, Image, LoaderCircle, SlidersHorizontal, Square, X } from "lucide-react";
+import { ArrowUp, History, Image, LoaderCircle, MessageSquarePlus, SlidersHorizontal, Square, X } from "lucide-react";
 import type { JsonRecord, ProductionApi } from "../../lib/api/client";
 import "./ChatWorkspace.css";
 
@@ -45,7 +46,7 @@ export function estimateContextTokens(messages: ChatMessage[], pendingText = "",
 }
 
 function storedModel(): string {
-  try { return localStorage.getItem("sohbet_llm_model") || ""; } catch { return ""; }
+  try { return sessionStorage.getItem("sohbet_llm_model") || ""; } catch { return ""; }
 }
 
 export function restoreSavedMessage(message: ChatMessage & { resim?: string }): ChatMessage {
@@ -248,6 +249,8 @@ export function ChatWorkspace({ api, initialModel }: Props) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  useEffect(() => { if (error) notify(error); }, [error]);
+  useEffect(() => { if (notice) notify(notice, "success"); }, [notice]);
   const [search, setSearch] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
   const active = useWorkspaceActive("chat");
@@ -256,8 +259,7 @@ export function ChatWorkspace({ api, initialModel }: Props) {
   const [toolsOpen, setToolsOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [promptEditing, setPromptEditing] = useState(false);
-  useOverlayScrollLock(promptEditing && active);
+  const [promptFocused, setPromptFocused] = useState(false);
   const [fullscreenImage, setFullscreenImage] = useState("");
   const [imageBusy, setImageBusy] = useState(false);
   const [library, setLibrary] = useState<LibraryImage[]>([]);
@@ -295,7 +297,7 @@ export function ChatWorkspace({ api, initialModel }: Props) {
     return () => { alive = false; };
   }, [api, initialModel]);
 
-  useEffect(() => { try { if (modelId) localStorage.setItem("sohbet_llm_model", modelId); } catch { /* Browser storage may be disabled. */ } }, [modelId]);
+  useEffect(() => { try { if (modelId) sessionStorage.setItem("sohbet_llm_model", modelId); } catch { /* Browser storage may be disabled. */ } }, [modelId]);
 
   useEffect(() => {
     let alive = true;
@@ -555,9 +557,7 @@ export function ChatWorkspace({ api, initialModel }: Props) {
     </aside>
 
     <div className="chat-main">
-      <WorkspaceHeader section="chat"><button type="button" onClick={() => setHistoryOpen(true)} aria-label="Sohbet geçmişini aç">Geçmiş</button><select aria-label="Sohbet LLM modeli" value={modelId} onChange={(event) => setModelId(event.target.value)} disabled={busy}>{!modelOptions.length && <option value="">Model yükleniyor</option>}{modelOptions.map(model => <option key={model.id} value={model.id}>{model.ad}{model.hazir ? "" : " · kurulu değil"}</option>)}</select><span className="workspace-header-count" role="progressbar" aria-label="Bağlam kullanımı" aria-valuemin={0} aria-valuemax={100} aria-valuenow={contextPercent} title={`${measuredContext === null ? "Yaklaşık" : "Ölçülen"} bağlam: ${contextUsed} / ${contextLimit} token`}>{contextPercent}%</span></WorkspaceHeader>
-      {error && <div className="chat-alert" role="alert">{error}</div>}
-      {notice && <p className="chat-notice" role="status">{notice}</p>}
+      <WorkspaceHeader section="chat"><button type="button" onClick={() => setHistoryOpen(true)} aria-label="Sohbet geçmişini aç" title="Geçmiş"><History size={15}/></button><button type="button" onClick={newChat} disabled={busy} aria-label="Yeni sohbet" title="Yeni sohbet"><MessageSquarePlus size={15}/></button><select className="chat-header-model" aria-label="Sohbet LLM modeli" value={modelId} onChange={(event) => setModelId(event.target.value)} disabled={busy}>{!modelOptions.length && <option value="">Model yükleniyor</option>}{modelOptions.map(model => <option key={model.id} value={model.id}>{model.ad}{model.hazir ? "" : " · kurulu değil"}</option>)}</select><span className="workspace-header-count" role="progressbar" aria-label="Bağlam kullanımı" aria-valuemin={0} aria-valuemax={100} aria-valuenow={contextPercent} title={`${measuredContext === null ? "Yaklaşık" : "Ölçülen"} bağlam: ${contextUsed} / ${contextLimit} token`}>{contextPercent}%</span></WorkspaceHeader>
 
       <div className="chat-transcript" aria-live="polite" aria-label="Sohbet mesajları">
         {messages.map((message, index) => <article className={`chat-message chat-message--${message.role}`} key={`${index}-${message.role}`}>
@@ -574,18 +574,32 @@ export function ChatWorkspace({ api, initialModel }: Props) {
         {activeJob && <div className="chat-job-state" role="status"><LoaderCircle size={14} className="chat-spinner"/><span>{activeJob.message}</span>{liveMetrics && <small>{[liveMetrics.tokens != null ? `${liveMetrics.tokens} token` : "", liveMetrics.tokensPerSecond != null ? `${liveMetrics.tokensPerSecond} tok/sn` : "", liveMetrics.elapsedSeconds != null ? `${liveMetrics.elapsedSeconds.toFixed(1)} sn` : ""].filter(Boolean).join(" · ")}</small>}</div>}
       </div>
 
-      <div className={`chat-composer-wrap${dragging ? " chat-composer-wrap--dragging" : ""}${promptEditing ? " chat-composer-wrap--editing" : ""}`} onDragEnter={(event) => { if (event.dataTransfer.types.includes("Files")) { event.preventDefault(); setDragging(true); } }} onDragOver={(event) => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }} onDrop={onDrop}>
+      <div className={`chat-composer-wrap${dragging ? " chat-composer-wrap--dragging" : ""}${promptFocused ? " chat-composer-wrap--focused" : ""}`} onDragEnter={(event) => { if (event.dataTransfer.types.includes("Files")) { event.preventDefault(); setDragging(true); } }} onDragOver={(event) => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }} onDrop={onDrop}>
         {images.length > 0 && <div className="chat-attachments" aria-label="Eklenecek görseller">{images.map((image, index) => <div className="chat-attachment" key={`${image.name}-${index}`}>
           <img src={image.dataUrl} alt=""/><span>{image.name}</span><button className="chat-icon-btn" onClick={() => setImages((current) => current.filter((_, itemIndex) => itemIndex !== index))} aria-label={`${image.name} görselini kaldır`}><X size={14}/></button>
         </div>)}</div>}
         {libraryOpen && <div className="chat-library" role="dialog" aria-label="Kütüphaneden görsel seç">{library.length ? library.map((item) => <button key={item.ad} onClick={() => void selectLibraryImage(item)} disabled={imageBusy || images.length >= MAX_IMAGES}><img src={item.thumb || item.url} alt=""/><span>{item.ad}</span></button>) : <p>Kütüphanede görsel yok.</p>}</div>}
         {dragging && <div className="chat-drop-hint">Görselleri mesaja eklemek için bırak</div>}
         <div className="chat-composer">
-          <button type="button" className="chat-compact-icon" aria-label="Ek seçenekler" aria-expanded={toolsOpen} onMouseDown={event => event.preventDefault()} onClick={() => { setToolsOpen(value => !value); setAddOpen(false); setSettingsOpen(false); }}>⋯</button>
-          {toolsOpen && <><div className="chat-menu-wrap"><button type="button" className="chat-compact-icon" aria-label="Referans ekle" aria-expanded={addOpen} onMouseDown={event => event.preventDefault()} onClick={() => { setAddOpen(value => !value); setSettingsOpen(false); }} disabled={busy || imageBusy || images.length >= MAX_IMAGES}>+</button>{addOpen && <div className="chat-compact-popover"><button type="button" onClick={() => { setAddOpen(false); fileInput.current?.click(); }}><Image size={15}/> Fotoğraf seç</button><button type="button" onClick={() => { setAddOpen(false); void openLibrary(); }}><Image size={15}/> Kütüphaneden seç</button></div>}</div><div className="chat-menu-wrap"><button type="button" className="chat-compact-icon" aria-label="Sohbet ayarları" aria-expanded={settingsOpen} onMouseDown={event => event.preventDefault()} onClick={() => { setSettingsOpen(value => !value); setAddOpen(false); }}><SlidersHorizontal size={16}/></button>{settingsOpen && <div className="chat-compact-popover"><button type="button" onClick={() => { setSettingsOpen(false); void convertChatToPrompt(); }} disabled={busy || !messages.length}>Sohbetten prompt üret</button></div>}</div></>}
+          <div className="composer-tools-stack">
+            {toolsOpen && <div className="composer-tools-column">
+              <div className="chat-menu-wrap">
+                <button type="button" className="pill-btn" aria-label="Sohbet ayarları" title="Sohbet ayarları" aria-expanded={settingsOpen} onMouseDown={event => event.preventDefault()} onClick={() => { setSettingsOpen(value => !value); setAddOpen(false); }}><SlidersHorizontal size={16}/></button>
+                {settingsOpen && <div className="chat-compact-popover"><button type="button" onMouseDown={event => event.preventDefault()} onClick={() => { setSettingsOpen(false); void convertChatToPrompt(); }} disabled={busy || !messages.length}>Sohbetten prompt üret</button></div>}
+              </div>
+              <div className="chat-menu-wrap">
+                <button type="button" className="pill-btn" aria-label="Referans ekle" title="Referans ekle" aria-expanded={addOpen} onMouseDown={event => event.preventDefault()} onClick={() => { setAddOpen(value => !value); setSettingsOpen(false); }} disabled={busy || imageBusy || images.length >= MAX_IMAGES}>+</button>
+                {addOpen && <div className="chat-compact-popover"><button type="button" onMouseDown={event => event.preventDefault()} onClick={() => { setAddOpen(false); fileInput.current?.click(); }}><Image size={15}/> Fotoğraf seç</button><button type="button" onMouseDown={event => event.preventDefault()} onClick={() => { setAddOpen(false); void openLibrary(); }}><Image size={15}/> Kütüphaneden seç</button></div>}
+              </div>
+            </div>}
+            <button type="button" className="pill-btn chat-tools-toggle" aria-label="Ek seçenekler" title="Ek seçenekler" aria-expanded={toolsOpen} onMouseDown={event => event.preventDefault()} onClick={() => { setToolsOpen(value => !value); setAddOpen(false); setSettingsOpen(false); }}>⋯</button>
+          </div>
           <input ref={fileInput} type="file" accept="image/jpeg,image/png,image/webp" multiple hidden onChange={(event) => void handleFiles(event.target.files)}/>
-          <label className="sr-only" htmlFor="chat-message">Mesaj</label><textarea id="chat-message" rows={1} placeholder="Mesajını yaz…" value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={onPaste} onFocus={() => setPromptEditing(true)} onBlur={() => setPromptEditing(false)} onKeyDown={(event) => { if (event.key === "Escape") event.currentTarget.blur(); if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.blur(); void send(); } }} disabled={busy}/>
-          {busy ? <button type="button" className="chat-compact-send chat-compact-send--stop" onClick={() => void cancelJob()} disabled={!activeJob || activeJob.state === "stopping"} aria-label="Yanıtı durdur"><Square size={13} fill="currentColor"/></button> : <button type="button" className="chat-compact-send" onClick={() => void send()} disabled={(!draft.trim() && !images.length) || imageBusy} aria-label="Gönder"><ArrowUp size={16}/></button>}
+          <label className="sr-only" htmlFor="chat-message">Mesaj</label><textarea id="chat-message" rows={promptFocused ? 4 : 1} placeholder="Mesajını yaz…" value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={onPaste} onFocus={() => setPromptFocused(true)} onBlur={() => setPromptFocused(false)} onKeyDown={(event) => { if (event.key === "Escape") event.currentTarget.blur(); if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.blur(); void send(); } }}/>
+          <div className="composer-actions-stack">
+            <button type="button" className="chat-compact-send" onMouseDown={event => event.preventDefault()} onClick={() => void send()} disabled={busy || (!draft.trim() && !images.length) || imageBusy} aria-label="Gönder"><ArrowUp size={16}/></button>
+            <button type="button" className="chat-compact-send chat-compact-send--stop" onMouseDown={event => event.preventDefault()} onClick={() => void cancelJob()} disabled={!busy || !activeJob || activeJob.state === "stopping"} aria-label="Yanıtı durdur"><Square size={13} fill="currentColor"/></button>
+          </div>
         </div>
       </div>
     </div>

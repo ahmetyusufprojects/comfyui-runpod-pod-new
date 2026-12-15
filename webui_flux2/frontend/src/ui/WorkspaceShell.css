@@ -193,7 +193,7 @@ body.workspace-menu-open { overflow: hidden; }
   .workspace-sidebar { width: min(360px, 100vw); }
   .workspace-global-error { right: 10px; bottom: 10px; }
 }
-.workspace-shell { --workspace-header-height: 38px; }
+.workspace-shell { --workspace-header-height: calc(38px + env(safe-area-inset-top, 0px)); }
 .workspace-topbar { position: relative; z-index: 40; height: var(--workspace-header-height); display: flex; align-items: center; gap: 8px; padding: 3px max(8px, env(safe-area-inset-right)) 3px max(8px, env(safe-area-inset-left)); background: #10131c; }
 .workspace-topbar__content { flex: 1; min-width: 0; }
 .workspace-topbar__content[hidden] { display: none; }

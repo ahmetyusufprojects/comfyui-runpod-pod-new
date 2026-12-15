@@ -45,7 +45,19 @@ const secondaryItems = [
 
 export function WorkspaceShell({ active, onNavigate, userName, isAdmin, onLock, children }: Props) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [scrolled, setScrolled] = useState(false);
   const [headerTarget, setHeaderTarget] = useState<HTMLDivElement | null>(null);
+
+  // İçerik kaydırıldıkça üst panel bulanık/yarı saydam hâle geçer (sayfa panelin altından akar).
+  useEffect(() => {
+    const onScroll = (event: Event) => {
+      const target = event.target;
+      const y = target === document ? window.scrollY : (target as HTMLElement)?.scrollTop ?? 0;
+      setScrolled(y > 4);
+    };
+    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    return () => document.removeEventListener("scroll", onScroll, { capture: true });
+  }, []);
   const menuButton = useRef<HTMLButtonElement>(null);
   const menuPanel = useRef<HTMLElement>(null);
 
@@ -74,7 +86,7 @@ export function WorkspaceShell({ active, onNavigate, userName, isAdmin, onLock, 
   };
 
   return <div className={`workspace-shell${active === "production" ? " workspace-shell--production" : ""}`}>
-    <header className="workspace-topbar">
+    <header className={`workspace-topbar${scrolled ? " is-scrolled" : ""}`}>
     <div ref={setHeaderTarget} className="workspace-topbar__content"/>
 
     <button type="button" className="workspace-topbar__lock" aria-label="Kasayı kilitle" title="Kasayı kilitle" onClick={onLock}><LockKeyhole size={15}/></button>

@@ -1872,7 +1872,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        # Ozel veri diskte onbellege yazilmasin.
+        # Hicbir kullanici verisi (gorseller dahil) tarayici diskinde kalmasin:
+        # gorseller istemcide yalnizca oturum belleginde tutulur.
         self.send_header("Cache-Control", "no-store")
         for k, v in (ek_baslik or []):
             self.send_header(k, v)

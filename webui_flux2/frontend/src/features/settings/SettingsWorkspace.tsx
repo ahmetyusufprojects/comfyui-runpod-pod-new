@@ -2,6 +2,7 @@ import { WorkspaceHeader } from "../../ui/WorkspaceShell";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, KeyRound, LoaderCircle, RefreshCw, Save, Shield, SlidersHorizontal } from "lucide-react";
 import type { JsonRecord, ProductionApi } from "../../lib/api/client";
+import { notify } from "../../ui/notify";
 import { PasswordInput } from "../../ui/PasswordInput";
 
 type Tab = "general" | "llm" | "prompts" | "security";
@@ -22,6 +23,8 @@ export function SettingsWorkspace({ api }: Props) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  useEffect(() => { if (error) notify(error); }, [error]);
+  useEffect(() => { if (message) notify(message, "success"); }, [message]);
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [vaultCurrent, setVaultCurrent] = useState("");
@@ -143,7 +146,7 @@ export function SettingsWorkspace({ api }: Props) {
   if (loading) return <section className="feature-page"><div className="feature-state"><LoaderCircle className="spin"/> Ayarlar yükleniyor…</div></section>;
   return <section className="feature-page settings-workspace" aria-label="Ayarlar">
     <WorkspaceHeader section="settings"><h1 className="workspace-header-label">Ayarlar</h1><nav className="workspace-header-tabs" aria-label="Ayar kategorileri">{tabs.map(([id, label]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => { setTab(id); setMessage(""); setError(""); }}>{label}</button>)}</nav><button type="button" onClick={() => void load()} aria-label="Ayarları yenile" title="Yenile"><RefreshCw size={15}/></button></WorkspaceHeader>
-    {error && <div className="feature-alert" role="alert">{error}</div>}{message && <p className="settings-notice" role="status">{message}</p>}
+
     {tab === "general" && <div className="settings-grid">
       <section className="feature-panel"><div className="feature-panel__heading"><div><p className="eyebrow">KAYITLAR</p><h2>Geçmiş ve varsayılan üretim</h2></div></div>
         <label className="settings-field">Geçmiş kayıt sınırı <small>0 değeri sınırsızdır.</small><input type="number" min={0} value={number(settings.gecmis_limiti, 0)} onChange={(e) => update("gecmis_limiti", Number(e.target.value))}/></label>
@@ -201,24 +204,24 @@ export function SettingsWorkspace({ api }: Props) {
       <section className="feature-panel"><div className="feature-panel__heading"><div><p className="eyebrow">HESAP</p><h2>Hesap parolası</h2></div></div><p className="muted">Giriş parolası kasa parolasından ayrıdır.</p><label className="settings-field">Mevcut hesap parolası<PasswordInput autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)}/></label><label className="settings-field">Yeni hesap parolası<PasswordInput autoComplete="new-password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)}/></label><button className="button" onClick={() => void changeAccountPassword()} disabled={busy || !currentPassword || !newPassword}>Hesap parolasını değiştir</button></section>
       <section className="feature-panel"><div className="feature-panel__heading"><div><p className="eyebrow">ŞİFRELİ KASA</p><h2>Kasa parolası</h2></div></div><p className="muted">Değişiklik sırasında kasa verileri yeni parolayla yeniden şifrelenir.</p><label className="settings-field">Mevcut kasa parolası<PasswordInput autoComplete="current-password" value={vaultCurrent} onChange={(e) => setVaultCurrent(e.target.value)}/></label><label className="settings-field">Yeni kasa parolası<PasswordInput autoComplete="new-password" value={vaultNext} onChange={(e) => setVaultNext(e.target.value)}/></label><label className="settings-field">Yeni parolayı doğrula<PasswordInput autoComplete="new-password" value={vaultRepeat} onChange={(e) => setVaultRepeat(e.target.value)}/></label><button className="button" onClick={() => void changeVaultPassword()} disabled={busy || !vaultCurrent || !vaultNext || !vaultRepeat}>Kasa parolasını değiştir</button></section>
     </div>}
-    {message && <p className="settings-notice settings-notice--bottom" role="status"><Check size={15}/>{message}</p>}
   </section>;
 }
 
 export function AdminWorkspace({ api }: { api: ProductionApi }) {
   type UserRow = { kullanici: string; rol: string; kota_mb: number; kota_kayit: number; kullanim_mb: number; kayit_sayisi: number };
   const [users, setUsers] = useState<UserRow[]>([]), [loading, setLoading] = useState(true), [busy, setBusy] = useState(false), [error, setError] = useState(""), [notice, setNotice] = useState("");
+  useEffect(() => { if (error) notify(error); }, [error]);
+  useEffect(() => { if (notice) notify(notice, "success"); }, [notice]);
   const [name, setName] = useState(""), [password, setPassword] = useState(""), [role, setRole] = useState("uye"), [quotaMb, setQuotaMb] = useState(0), [quotaCount, setQuotaCount] = useState(0);
   const load = useCallback(async () => { setLoading(true); setError(""); try { const data = await api.get<JsonRecord>("/api/kullanicilar"); setUsers(Array.isArray(data.kullanicilar) ? data.kullanicilar as UserRow[] : []); } catch (reason) { setError(reason instanceof Error ? reason.message : "Kullanıcı listesi alınamadı."); } finally { setLoading(false); } }, [api]);
   useEffect(() => { void load(); }, [load]);
   const run = async (action: () => Promise<unknown>, ok: string) => { setBusy(true); setError(""); setNotice(""); try { await action(); setNotice(ok); await load(); } catch (reason) { setError(reason instanceof Error ? reason.message : "İşlem başarısız."); } finally { setBusy(false); } };
   const create = (event: React.FormEvent) => { event.preventDefault(); void run(() => api.post("/api/kullanici/ekle", { kullanici: name.trim(), sifre: password, rol: role, kota_mb: quotaMb, kota_kayit: quotaCount }), `“${name.trim()}” kullanıcısı eklendi.`).then(() => { setName(""); setPassword(""); }); };
   return <section className="feature-page" aria-label="Kullanıcılar"><WorkspaceHeader section="admin"><h1 className="workspace-header-label">Kullanıcılar</h1><button type="button" onClick={() => void load()} aria-label="Kullanıcıları yenile" title="Yenile"><RefreshCw size={15}/></button></WorkspaceHeader>
-    {error && <div className="feature-alert" role="alert">{error}</div>}{notice && <p className="settings-notice" role="status">{notice}</p>}
     <section className="feature-panel"><div className="feature-panel__heading"><div><p className="eyebrow">HESAPLAR</p><h2>{users.length} kullanıcı</h2></div></div>
       {loading ? <p className="muted" role="status">Kullanıcılar yükleniyor…</p> : error ? <p className="muted">Liste alınamadı. Yeniden deneyebilirsin.</p> : !users.length ? <p className="muted">Kullanıcı kaydı bulunamadı.</p> : <div className="admin-user-list">{users.map((user) => <AdminUser key={user.kullanici} user={user} busy={busy} onSave={(mb, count) => void run(() => api.post("/api/kullanici/kota", { kullanici: user.kullanici, kota_mb: mb, kota_kayit: count }), `“${user.kullanici}” kotası güncellendi.`)} onDelete={() => { if (window.confirm(`${user.kullanici} hesabı ve bu hesaba ait veriler silinsin mi?`)) void run(() => api.post("/api/kullanici/sil", { kullanici: user.kullanici }), `“${user.kullanici}” hesabı silindi.`); }}/>)}</div>}
     </section>
-    <form className="feature-panel admin-create" onSubmit={create}><div className="feature-panel__heading"><div><p className="eyebrow">YENİ HESAP</p><h2>Kullanıcı ekle</h2></div></div><div className="settings-fields-three"><label className="settings-field">Kullanıcı adı<input value={name} onChange={(e) => setName(e.target.value)} required autoComplete="off"/></label><label className="settings-field">İlk parola<PasswordInput value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="new-password"/></label><label className="settings-field">Rol<select value={role} onChange={(e) => setRole(e.target.value)}><option value="uye">Üye</option><option value="admin">Admin</option></select></label><label className="settings-field">Kota · MB<input type="number" min={0} value={quotaMb} onChange={(e) => setQuotaMb(Number(e.target.value))}/></label><label className="settings-field">Kota · kayıt<input type="number" min={0} value={quotaCount} onChange={(e) => setQuotaCount(Number(e.target.value))}/></label></div><p className="muted">0 kota değeri sınırsız alan veya kayıt anlamına gelir.</p><button className="button button--primary" disabled={busy}>Hesap oluştur</button></form>
+    <form className="feature-panel admin-create" onSubmit={create}><div className="feature-panel__heading"><div><p className="eyebrow">YENİ HESAP</p><h2>Kullanıcı ekle</h2></div></div><div className="settings-fields-three"><label className="settings-field">Kullanıcı adı<input value={name} onChange={(e) => setName(e.target.value)} required autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}/></label><label className="settings-field">İlk parola<PasswordInput value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="new-password"/></label><label className="settings-field">Rol<select value={role} onChange={(e) => setRole(e.target.value)}><option value="uye">Üye</option><option value="admin">Admin</option></select></label><label className="settings-field">Kota · MB<input type="number" min={0} value={quotaMb} onChange={(e) => setQuotaMb(Number(e.target.value))}/></label><label className="settings-field">Kota · kayıt<input type="number" min={0} value={quotaCount} onChange={(e) => setQuotaCount(Number(e.target.value))}/></label></div><p className="muted">0 kota değeri sınırsız alan veya kayıt anlamına gelir.</p><button className="button button--primary" disabled={busy}>Hesap oluştur</button></form>
   </section>;
 }
 

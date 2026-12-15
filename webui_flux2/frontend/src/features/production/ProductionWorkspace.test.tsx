@@ -64,18 +64,21 @@ describe("React üretim alanı",()=>{
     expect(pendingModel).toHaveTextContent("indirilmedi");
   });
 
-  it("prompt odağında ek composer kontrollerini gizler, gönder düğmesini tutar ve Escape ile kapatır",async()=>{
+  it("prompt odağında tam ekrana geçmeden kontrolleri korur, satır sayısını artırır ve Escape ile kapatır",async()=>{
     await ready(fakeApi());
     const prompt=screen.getByRole("textbox",{name:"İsteğini yaz"});
     fireEvent.click(screen.getByRole("button",{name:"Ek seçenekler"}));
+    expect(prompt).toHaveAttribute("rows","1");
     fireEvent.focus(prompt);
-    expect(prompt.closest(".composer")).toHaveClass("composer--prompt-editing");
-    expect(screen.getByRole("button",{name:"Referans ekle"}).parentElement).toHaveClass("is-hidden");
-    expect(screen.getByRole("button",{name:"Üretim ayarları"})).toHaveClass("is-hidden");
-    expect(screen.getByRole("button",{name:"Üret"})).toBeInTheDocument();
-    expect(screen.getByRole("button",{name:"Durdur"})).toHaveClass("is-hidden");
-    fireEvent.keyDown(prompt,{key:"Escape"});
+    expect(prompt.closest(".composer")).toHaveClass("composer--prompt-focused");
     expect(prompt.closest(".composer")).not.toHaveClass("composer--prompt-editing");
+    expect(prompt).toHaveAttribute("rows","4");
+    expect(screen.getByRole("button",{name:"Referans ekle"}).parentElement).not.toHaveClass("is-hidden");
+    expect(screen.getByRole("button",{name:"Üretim ayarları"})).not.toHaveClass("is-hidden");
+    expect(screen.getByRole("button",{name:"Üret"})).toBeInTheDocument();
+    expect(screen.getByRole("button",{name:"Durdur"})).not.toHaveClass("is-hidden");
+    fireEvent.keyDown(prompt,{key:"Escape"});
+    expect(prompt.closest(".composer")).not.toHaveClass("composer--prompt-focused");
   });
 
   it("eski istek alanlarıyla kuyruğa gönderir ve durdurma çağrısı yapar",async()=>{

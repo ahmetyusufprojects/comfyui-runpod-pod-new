@@ -1,5 +1,7 @@
 import { imageClickZone } from "../../ui/imageNavigation";
 import { useOverlayScrollLock } from "../../ui/overlay";
+import { CachedImage } from "../../ui/CachedImage";
+import { notify } from "../../ui/notify";
 import { ImageFullscreen } from "../../ui/ImageFullscreen";
 import { WorkspaceHeader } from "../../ui/WorkspaceShell";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -117,7 +119,7 @@ function MediaThumbnail({ item }: { item: MediaItem }) {
   if (item.tur === "video" && !item.video_poster_url && !item.thumb) {
     return <video src={item.url} preload="metadata" muted playsInline aria-label="Video önizlemesi" />;
   }
-  return <img src={mediaUrl(item)} loading="lazy" alt={item.tur === "video" ? "Video kapağı" : ""} />;
+  return <CachedImage src={mediaUrl(item)} loading="lazy" alt={item.tur === "video" ? "Video kapağı" : ""} />;
 }
 
 function imageDimensions(item: MediaItem): [number, number] | null {
@@ -286,7 +288,7 @@ function MediaDialog({ item, metadata, detailLoading, detailError, list, index, 
       </header>
       <div className="gallery-dialog__body">
         <div className={`gallery-preview${!isVideo ? " gallery-preview--image-only" : ""}`}>
-          {isVideo ? <video controls playsInline poster={item.video_poster_url || undefined} src={item.url} aria-label="Video ayrıntıları" /> : <img src={item.url} alt="" role="button" tabIndex={0} aria-label="Görseli tam ekranda aç" onClick={event => { const zone = imageClickZone(event); if (zone === 0) setFullscreen(true); else if ((zone < 0 ? hasPrevious : hasNext) && !busy) void onStep(zone); }} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setFullscreen(true); } }} />}
+          {isVideo ? <video controls playsInline poster={item.video_poster_url || undefined} src={item.url} aria-label="Video ayrıntıları" /> : <CachedImage src={item.url} alt="" role="button" tabIndex={0} aria-label="Görseli tam ekranda aç" onClick={event => { const zone = imageClickZone(event); if (zone === 0) setFullscreen(true); else if ((zone < 0 ? hasPrevious : hasNext) && !busy) void onStep(zone); }} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setFullscreen(true); } }} />}
           {fullscreen && <ImageFullscreen src={item.url} onClose={() => setFullscreen(false)} onStep={direction => { if ((direction < 0 ? hasPrevious : hasNext) && !busy) void onStep(direction); }}/>}
         </div>
         <div className="gallery-detail">
@@ -366,6 +368,9 @@ export function GalleryWorkspace({ api, initialTab = "archive", onUseReference, 
   const [cinematicMode, setCinematicMode] = useState<"off" | "soft" | "vivid">("off");
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState("");
+  useEffect(() => { if (archiveError) notify(archiveError); }, [archiveError]);
+  useEffect(() => { if (libraryError) notify(libraryError); }, [libraryError]);
+  useEffect(() => { if (historyError) notify(historyError); }, [historyError]);
   const [historyStatus, setHistoryStatus] = useState("");
   const [activeAlbum, setActiveAlbum] = useState<MediaItem | null>(null);
   const [albumItems, setAlbumItems] = useState<MediaItem[]>([]);
@@ -741,7 +746,6 @@ export function GalleryWorkspace({ api, initialTab = "archive", onUseReference, 
       </div>
       {uploadStatus && <p className="gallery-status" role="status">{uploadStatus}</p>}
       {selectionMode && <div className="gallery-selection-bar"><span aria-live="polite">{selectedHashes.size} görsel seçildi</span><div><button type="button" className="gallery-button" onClick={selectCurrentPage}>Bu sayfayı seç</button><button type="button" className="gallery-button gallery-button--quiet" onClick={() => setSelectedHashes(new Set())}>Temizle</button><button type="button" className="gallery-button gallery-button--danger" disabled={!selectedHashes.size || archiveBusy} onClick={() => void removeArchiveItems(Array.from(selectedHashes))}>Arşivden kaldır</button></div></div>}
-      {archiveError && <p className="gallery-alert" role="alert">{archiveError}</p>}
       {archiveLoading && <p className="gallery-loading" role="status"><LoaderCircle size={16} className="gallery-spin" /> Arşiv yükleniyor…</p>}
       {!archiveLoading && archiveItems.length === 0 && <div className="gallery-empty"><ImageIcon size={25} /><h2>{archiveQuery ? "Eşleşen görsel yok" : "Arşiv henüz boş"}</h2><p>Üretimler, kütüphane öğeleri ve eklediğin görseller burada birlikte görünür.</p></div>}
       <div className={`gallery-grid${archiveView === "akis" ? " gallery-grid--flow" : ""}`}>{archiveItems.map((item, index) => <MediaCard key={item.hash ?? `${item.ad}-${index}`} item={item} selectable={selectionMode} selected={!!item.hash && selectedHashes.has(item.hash)} onToggle={() => toggleSelected(item.hash)} onOpen={() => selectionMode ? toggleSelected(item.hash) : openDialog(archiveItems, index)} />)}</div>
@@ -750,7 +754,6 @@ export function GalleryWorkspace({ api, initialTab = "archive", onUseReference, 
 
     {tab === "library" && <section aria-label="Kütüphane">
       <div className="gallery-toolbar"><label className="gallery-search"><span className="sr-only">Kütüphanede ara</span><input type="search" placeholder="Görsel adına göre ara…" value={libraryQuery} onChange={(event) => setLibraryQuery(event.target.value)} /></label><div className="gallery-toolbar__actions"><GalleryViewButtons value={libraryView} onChange={setLibraryView} label="Kütüphane"/><button type="button" className="gallery-button gallery-button--danger" disabled={!libraryItems.length || libraryLoading} onClick={() => void clearLibrary()}>Kütüphaneyi temizle</button><button type="button" className="gallery-button" disabled={libraryLoading} onClick={() => void loadLibrary()}>Yenile</button></div></div>
-      {libraryError && <p className="gallery-alert" role="alert">{libraryError}</p>}
       {libraryLoading && <p className="gallery-loading" role="status"><LoaderCircle size={16} className="gallery-spin" /> Kütüphane yükleniyor…</p>}
       {!libraryLoading && filteredLibrary.length === 0 && <div className="gallery-empty"><ImageIcon size={25} /><h2>{libraryQuery ? "Eşleşen görsel yok" : "Kütüphane henüz boş"}</h2><p>Üretimlerde kullanılan veya kaydedilen görseller burada bulunur.</p></div>}
       <div className={`gallery-grid${libraryView === "akis" ? " gallery-grid--flow" : ""}`}>{filteredLibrary.map((item, index) => <MediaCard key={`${item.ad}-${index}`} item={item} onOpen={() => openDialog(filteredLibrary, index)} />)}</div>
@@ -761,7 +764,6 @@ export function GalleryWorkspace({ api, initialTab = "archive", onUseReference, 
       <div className="gallery-toolbar"><label className="gallery-search"><span className="sr-only">Geçmişte ara</span><input type="search" placeholder="Prompt, model veya tarihe göre ara…" value={historyQuery} onChange={(event) => { setHistoryQuery(event.target.value); setHistoryPage(1); }} /></label><div className="gallery-toolbar__actions"><GalleryViewButtons value={historyViewMode} onChange={changeHistoryView} label="Geçmiş"/><label className="gallery-filter"><input type="checkbox" checked={favoritesOnly} onChange={(event) => { setFavoritesOnly(event.target.checked); setHistoryPage(1); setActiveAlbum(null); }} /> Favoriler</label><label className="gallery-filter"><input type="checkbox" checked={groupAlbums} onChange={(event) => changeAlbumGrouping(event.target.checked)} /> Albümleri grupla</label><button type="button" className="gallery-button gallery-button--danger" disabled={!historyTotal || historyLoading || albumLoading} onClick={() => void clearHistory()}>Geçmişi temizle</button></div></div>
       {historyStatus && <p className="gallery-status" role="status">{historyStatus}</p>}
       {activeAlbum && <div className="gallery-album-banner"><button type="button" className="gallery-button gallery-button--quiet" onClick={() => { setActiveAlbum(null); setAlbumItems([]); }}>← Albümlere dön</button><div><h2>{activeAlbum.prompt || "Üretim albümü"}</h2><p>{albumTotal} öğe · sayfa {albumPage} / {Math.max(1, Math.ceil(albumTotal / historyPerPage))}</p></div></div>}
-      {historyError && <p className="gallery-alert" role="alert">{historyError}</p>}
       {(historyLoading || albumLoading) && <p className="gallery-loading" role="status"><LoaderCircle size={16} className="gallery-spin" /> Geçmiş yükleniyor…</p>}
       {!historyLoading && !albumLoading && historyView.length === 0 && <div className="gallery-empty"><ImageIcon size={25} /><h2>{historyQuery || favoritesOnly ? "Eşleşen kayıt yok" : "Henüz üretim yok"}</h2><p>Ürettiğin görseller ve videolar burada listelenir.</p></div>}
       <div className={`gallery-grid${historyViewMode === "akis" ? " gallery-grid--flow" : ""}`}>{historyView.map((item, index) => item.album && !activeAlbum ? <button type="button" key={item.album_id ?? item.kayit ?? index} className="gallery-album-card" onClick={() => void openAlbum(item)}><span className="gallery-card__image"><MediaThumbnail item={item} /><span className="gallery-album-card__count">{item.album_count} öğe</span></span><span><strong>{item.prompt || "Üretim albümü"}</strong><small>{dateLabel(item.tarih)}</small></span></button> : <MediaCard key={`${item.kayit}-${item.dosya}-${index}`} item={item} onOpen={() => openDialog(historyView, index)} />)}</div>

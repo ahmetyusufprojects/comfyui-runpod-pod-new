@@ -1,9 +1,19 @@
 import { useOverlayScrollLock, useSwipeToClose } from "../../ui/overlay";
-import { useWorkspaceActive } from "../../ui/WorkspaceShell";
-import { WorkspaceHeader } from "../../ui/WorkspaceShell";
+import { useWorkspaceActive, WorkspaceHeader } from "../../ui/WorkspaceShell";
+import { BottomSheet } from "../../ui/BottomSheet";
+import { ImageFullscreen } from "../../ui/ImageFullscreen";
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent } from "react";
-import { ArrowUp, Check, LoaderCircle, RefreshCw, X } from "lucide-react";
+import { ArrowUp, Check, Copy, Download, History, Image as ImageIcon, Images, LoaderCircle, PenLine, SlidersHorizontal, Square, X } from "lucide-react";
 import type { JsonRecord, ProductionApi } from "../../lib/api/client";
+import { ASPECT_PRESETS, parseAspectRatio, roundedDimsForRatio, simplifiedRatioText } from "../production/GenerationOptions";
+import {
+  applyEditInstruction,
+  runPromptPipeline,
+  translatePrompt,
+  type LlmCallable,
+  type LlmMessage,
+  type PipelineEvent,
+} from "./promptPipeline";
 import "./PromptStudio.css";
 
 export type PromptMode = "fikir" | "gorsel" | "birlestir" | "video" | "duzenle" | "ceviri";
@@ -18,6 +28,8 @@ export interface PromptResult extends JsonRecord {
   token?: number;
   tok_s?: number;
   uyari?: string;
+  width?: number;
+  height?: number;
 }
 export interface PromptPresetDefaults extends JsonRecord {
   model?: string;
@@ -44,13 +56,28 @@ export interface SavedPromptPreset extends JsonRecord {
   negative?: string;
 }
 export type PromptRef = { name: string; mime: string; data: string; preview: string };
-type PendingPrompt = { id: string; mode: PromptMode; text: string; refs: PromptRef[] };
-type HistoryEntry = PromptResult & { id: string; yildiz?: boolean; tarih?: string; mod?: string; metin?: string };
+type HistoryEntry = PromptResult & { id: string; yildiz?: boolean; tarih?: string; mod?: string; metin?: string; dil?: string };
 type LlmOption = { id: string; ad: string; hazir?: boolean };
 type JobStatus = "queued" | "running" | "stopping" | "done" | "error" | "cancelled";
 type ActiveJob = { id: string; status: JobStatus; message: string };
 type LlmStatus = { canli?: boolean; saglik?: string; pid?: number; ctx?: number; ngl?: number; yukleme_ms?: number; uretim_suruyor?: boolean };
 type RuntimeStatus = { llm?: LlmStatus; vram_bos_mb?: number | null; uretim_suruyor?: boolean };
+
+export interface StudioRecord {
+  id: string;
+  userPrompt: string;
+  en: string;
+  tr: string;
+  keywords: string[];
+  aspect: string | null;
+  negative: string;
+  plan?: string;
+  events: PipelineEvent[];
+  error?: string;
+  profile: string;
+  createdAt: number;
+  serverEntryId?: string;
+}
 
 interface Props {
   api: ProductionApi;
@@ -70,8 +97,25 @@ const PROFILE_OPTIONS: Array<[PromptProfile, string]> = [
   ["minimaxh3", "MiniMax H3 · video"], ["wan22", "Wan 2.2 · sessiz video"],
 ];
 
+const RECORDS_KEY = "ps_pipeline_records_v1";
+const EVENT_LABELS: Record<PipelineEvent["type"], string> = {
+  user: "Kullanıcı isteği", plan: "Plan", gen: "İngilizce prompt", check_ok: "Sadıklık denetimi",
+  check_fail: "Sadıklık eksik", fix: "Düzeltme", reset: "Bağlam sıfırlandı", translate: "Türkçe çeviri",
+  edit: "Düzenleme", apply: "Uygulandı", error: "Hata",
+};
+
 function readPreference(key: string): string {
-  try { return localStorage.getItem(key) || ""; } catch { return ""; }
+  try { return sessionStorage.getItem(key) || ""; } catch { return ""; }
+}
+function writePreference(key: string, value: string) {
+  try { sessionStorage.setItem(key, value); } catch { /* yok say */ }
+}
+function loadRecords(): StudioRecord[] {
+  try {
+    const raw = sessionStorage.getItem(RECORDS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter(item => item && typeof item.en === "string") : [];
+  } catch { return []; }
 }
 
 export function resolvePromptProfile(profile: PromptProfile, defaults?: PromptPresetDefaults): Exclude<PromptProfile, "auto"> {
@@ -111,45 +155,36 @@ function toJobStatus(value: unknown): JobStatus {
   return "running";
 }
 
-function buildRequest(item: PendingPrompt, profile: PromptProfile, llmModel: string, creativity: number, language: string, bbox: boolean, editContext: string, initialPrompt: string): JsonRecord {
-  const text = item.mode === "duzenle"
-    ? `Mevcut promptu kullanıcının isteğine göre düzenle.\n\nMevcut prompt:\n${initialPrompt}\n\nDüzenleme isteği:\n${item.text}\n\nÖnceki düzenleme bağlamı:\n${editContext}`
-    : item.text;
-  return {
-    mod: item.mode,
-    metin: text,
-    dil: language,
-    yaraticilik: creativity,
-    gorseller: item.refs.map((ref) => ({ mime: ref.mime, veri: ref.data })),
-    model_prompt_profile: profile,
-    llm_model: llmModel || undefined,
-    bbox_mode: profile === "flux3" && bbox,
-  };
-}
-
-export function PromptStudio({ api, initialPrompt = "", initialNegative = "", editMode = false, onApply, onQuickGenerate, presetDefaults, editContext: suppliedEditContext = "", onEditContextChange }: Props) {
-  const [mode, setMode] = useState<PromptMode>(editMode ? "duzenle" : "fikir");
+export function PromptStudio({ api, initialPrompt = "", initialNegative = "", editMode = false, onApply, onQuickGenerate, presetDefaults }: Props) {
   const [profile, setProfile] = useState<PromptProfile>(() => PROFILE_OPTIONS.some(([value]) => value === readPreference("ps_prompt_profile")) ? readPreference("ps_prompt_profile") as PromptProfile : "auto");
-  const [language, setLanguage] = useState("en");
-  const [creativity, setCreativity] = useState(0.7);
-  const [repeat, setRepeat] = useState(1);
+  const [creativity, setCreativity] = useState(() => { const v = Number(readPreference("ps_creativity")); return v >= 0.2 && v <= 1.2 ? v : 0.7; });
   const [llms, setLlms] = useState<LlmOption[]>([]);
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus>({});
   const [preloadJob, setPreloadJob] = useState<ActiveJob | null>(null);
   const [preloadBusy, setPreloadBusy] = useState(false);
+  const [loadedModelId, setLoadedModelId] = useState<string | null>(null);
   const [llmModel, setLlmModel] = useState(() => readPreference("ps_llm_model"));
-  const [bbox, setBbox] = useState(() => readPreference("ps_flux3_bbox") === "true");
   const [draft, setDraft] = useState("");
+  const [promptFocused, setPromptFocused] = useState(false);
   const [refs, setRefs] = useState<PromptRef[]>([]);
   const [library, setLibrary] = useState<Array<{ ad: string; url: string; thumb?: string }>>([]);
-  const [libraryOpen, setLibraryOpen] = useState(false);
   const [libraryLoading, setLibraryLoading] = useState(false);
-  const [pending, setPending] = useState<PendingPrompt[]>([]);
-  const pendingRef = useRef<PendingPrompt[]>([]);
-  const runner = useRef(false);
-  const [queueRunning, setQueueRunning] = useState(false);
-  const [activeJob, setActiveJob] = useState<ActiveJob | null>(null);
-  const [result, setResult] = useState<PromptResult | null>(null);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [refSubOpen, setRefSubOpen] = useState(false);
+  const [editModeOn, setEditModeOn] = useState(editMode);
+  const [planned, setPlanned] = useState(() => readPreference("ps_planned") === "true");
+  const [fidelity, setFidelity] = useState(() => readPreference("ps_fidelity") !== "false");
+  const [aspectMode, setAspectMode] = useState<"auto" | "preset" | "custom">(() => ["preset", "custom"].includes(readPreference("ps_aspect_mode")) ? readPreference("ps_aspect_mode") as "preset" | "custom" : "auto");
+  const [aspectPreset, setAspectPreset] = useState(() => readPreference("ps_aspect_preset") || "1:1");
+  const [aspectCustomW, setAspectCustomW] = useState(() => Number(readPreference("ps_aspect_custom_w")) > 0 ? Number(readPreference("ps_aspect_custom_w")) : 16);
+  const [aspectCustomH, setAspectCustomH] = useState(() => Number(readPreference("ps_aspect_custom_h")) > 0 ? Number(readPreference("ps_aspect_custom_h")) : 9);
+  const [busy, setBusy] = useState(false);
+  const [activeMessage, setActiveMessage] = useState("");
+  const cancelledRef = useRef(false);
+  const currentJobRef = useRef<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [records, setRecords] = useState<StudioRecord[]>(loadRecords);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [negative, setNegative] = useState(initialNegative);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [historySearch, setHistorySearch] = useState("");
@@ -163,43 +198,35 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
   const [presets, setPresets] = useState<SavedPromptPreset[]>([]);
   const [presetsLoading, setPresetsLoading] = useState(false);
   const [presetError, setPresetError] = useState("");
-  const [editContext, setEditContext] = useState(suppliedEditContext);
-  const editContextRef = useRef(suppliedEditContext);
-  const fileInputs = useRef<Array<HTMLInputElement | null>>([]);
-  const reconnectRef = useRef(false);
-  const preloadStorageKey = useRef("");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [eventsOpen, setEventsOpen] = useState(false);
+  const [imagesOpen, setImagesOpen] = useState(false);
+  const [recordImages, setRecordImages] = useState<Array<{ url: string; thumb?: string; prompt?: string }>>([]);
+  const [imagesLoading, setImagesLoading] = useState(false);
+  const [fullscreenImage, setFullscreenImage] = useState("");
 
-  const loadPresets = async () => {
-    setPresetsLoading(true);
-    setPresetError("");
-    try {
-      const data = await api.get<JsonRecord>("/api/promptlar");
-      setPresets(Array.isArray(data.promptlar) ? data.promptlar as SavedPromptPreset[] : []);
-    } catch (reason) {
-      setPresetError(reason instanceof Error ? reason.message : "Kayıtlı promptlar yüklenemedi.");
-    } finally {
-      setPresetsLoading(false);
-    }
-  };
+  const selected = records.find(record => record.id === selectedId) ?? null;
+  useEffect(() => { if (!selectedId && records.length) setSelectedId(records[0].id); }, [records, selectedId]);
+  useEffect(() => { if (selected) setNegative(selected.negative || ""); }, [selectedId]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setNegative(initialNegative); }, [initialNegative]);
+  useEffect(() => { setEditModeOn(editMode); }, [editMode]);
 
-  const applyPreset = (preset: SavedPromptPreset) => {
-    const savedPrompt = String(preset.prompt ?? "");
-    const savedNegative = String(preset.negative ?? "");
-    setResult({ ...preset, positive: savedPrompt, negative: savedNegative });
-    setNegative(savedNegative);
-    onApply?.({ ...preset, positive: savedPrompt, negative: savedNegative });
-    setStatus(`“${preset.ad}” kaydı üretim alanına uygulandı.`);
-  };
+  useEffect(() => {
+    writePreference("ps_prompt_profile", profile);
+    writePreference("ps_planned", String(planned));
+    writePreference("ps_fidelity", String(fidelity));
+    writePreference("ps_aspect_mode", aspectMode);
+    writePreference("ps_aspect_preset", aspectPreset);
+    writePreference("ps_aspect_custom_w", String(aspectCustomW));
+    writePreference("ps_aspect_custom_h", String(aspectCustomH));
+    if (llmModel) writePreference("ps_llm_model", llmModel);
+  }, [profile, planned, fidelity, aspectMode, aspectPreset, aspectCustomW, aspectCustomH, llmModel]);
 
-  const deletePreset = async (preset: SavedPromptPreset) => {
-    try {
-      await api.post("/api/promptlar/sil", { ad: preset.ad });
-      setPresets(current => current.filter(item => item.ad !== preset.ad));
-      setStatus(`“${preset.ad}” kaydı silindi.`);
-    } catch (reason) {
-      setPresetError(reason instanceof Error ? reason.message : "Prompt kaydı silinemedi.");
-    }
-  };
+  const persistRecords = useCallback((next: StudioRecord[]) => {
+    setRecords(next);
+    try { sessionStorage.setItem(RECORDS_KEY, JSON.stringify(next.slice(0, 50))); } catch { /* yok say */ }
+  }, []);
 
   const refreshModelStatus = useCallback(async () => {
     const data = await api.get<JsonRecord>("/api/durum");
@@ -210,38 +237,19 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
   }, [api]);
 
   useEffect(() => {
-    setMode(editMode ? "duzenle" : "fikir");
-    if (!editMode) {
-      setEditContext("");
-      editContextRef.current = "";
-      onEditContextChange?.("");
-    } else {
-      setEditContext(suppliedEditContext);
-      editContextRef.current = suppliedEditContext;
-    }
-  }, [editMode]);
-
-  useEffect(() => {
-    if (!editMode || editContextRef.current === suppliedEditContext) return;
-    editContextRef.current = suppliedEditContext;
-    setEditContext(suppliedEditContext);
-  }, [editMode, suppliedEditContext]);
-
-  useEffect(() => { setNegative(initialNegative); }, [initialNegative]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem("ps_prompt_profile", profile);
-      localStorage.setItem("ps_flux3_bbox", String(bbox));
-      if (llmModel) localStorage.setItem("ps_llm_model", llmModel);
-    } catch { /* Browser storage may be disabled. */ }
-  }, [profile, bbox, llmModel]);
-
-  useEffect(() => {
     let alive = true;
     refreshModelStatus().catch((reason: unknown) => { if (alive) setError(reason instanceof Error ? reason.message : "LLM modelleri yüklenemedi."); });
     return () => { alive = false; };
   }, [refreshModelStatus]);
+
+  const loadPresets = async () => {
+    setPresetsLoading(true); setPresetError("");
+    try {
+      const data = await api.get<JsonRecord>("/api/promptlar");
+      setPresets(Array.isArray(data.promptlar) ? data.promptlar as SavedPromptPreset[] : []);
+    } catch (reason) { setPresetError(reason instanceof Error ? reason.message : "Kayıtlı promptlar yüklenemedi."); }
+    finally { setPresetsLoading(false); }
+  };
 
   const loadHistory = async (query = historySearch) => {
     setHistoryLoading(true);
@@ -249,45 +257,16 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
       const data = await api.get<JsonRecord>(`/api/prompt-gecmisi?limit=200&q=${encodeURIComponent(query)}`);
       setHistory(Array.isArray(data.kayitlar) ? data.kayitlar as HistoryEntry[] : []);
       setError("");
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Prompt geçmişi yüklenemedi.");
-    } finally {
-      setHistoryLoading(false);
-    }
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Prompt geçmişi yüklenemedi."); }
+    finally { setHistoryLoading(false); }
   };
 
-  useEffect(() => { void loadHistory(""); }, [api]);
-  useEffect(() => { void loadPresets(); }, [api]);
+  useEffect(() => { void loadHistory(""); void loadPresets(); }, [api]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => {
-    let alive = true;
-    const reconnectPreload = async () => {
-      try {
-        const me = await api.me();
-        const username = String(me.kullanici ?? "");
-        if (!username) return;
-        const key = `llm_is_llm_preload_${username}`;
-        preloadStorageKey.current = key;
-        const data = await api.get<JsonRecord>("/api/isler");
-        if (!alive) return;
-        const jobs = Array.isArray(data.isler) ? data.isler as JsonRecord[] : [];
-        const active = jobs.filter((job) => job.tur === "llm_preload" && (job.durum === "kuyrukta" || job.durum === "calisiyor"));
-        let saved = "";
-        try { saved = localStorage.getItem(key) ?? ""; } catch { /* storage may be disabled */ }
-        const found = (saved && active.find((job) => job.is_id === saved)) || active.at(-1);
-        if (typeof found?.is_id !== "string") return;
-        try { localStorage.setItem(key, found.is_id); } catch { /* storage may be disabled */ }
-        setPreloadJob({ id: found.is_id, status: toJobStatus(found.durum), message: "Önceden başlatılan model hazırlığı izleniyor" });
-      } catch { /* A status reconnect is best effort; the Prompt Studio remains usable. */ }
-    };
-    void reconnectPreload();
-    return () => { alive = false; };
-  }, [api]);
-
+  // ----- LLM ön-hazırlık durumu (korundu) -----
   useEffect(() => {
     if (!preloadJob || !["queued", "running", "stopping"].includes(preloadJob.status)) return;
-    let alive = true;
-    let timer: number | undefined;
+    let alive = true; let timer: number | undefined;
     const poll = async () => {
       try {
         const data = await api.get<JsonRecord>(`/api/is/${encodeURIComponent(preloadJob.id)}`);
@@ -297,45 +276,47 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
         if (state === "done" || state === "error" || state === "cancelled") {
           setStatus(state === "done" ? "LLM modeli hazır." : state === "cancelled" ? "Model hazırlama durduruldu." : String(data.hata ?? "Model hazırlanamadı."));
           setPreloadJob(null);
-          try { if (preloadStorageKey.current) localStorage.removeItem(preloadStorageKey.current); } catch { /* storage may be disabled */ }
           if (state === "done") await refreshModelStatus();
           return;
         }
-        setPreloadJob((job) => job?.id === preloadJob.id ? {
-          ...job,
-          status: state,
-          message: String(progress.calisan ?? (state === "queued" ? `LLM kuyruğunda${data.sira ? ` · sıra ${data.sira}` : ""}` : "LLM modeli hazırlanıyor")),
-        } : job);
+        setPreloadJob(job => job?.id === preloadJob.id ? { ...job, status: state, message: String(progress.calisan ?? "LLM modeli hazırlanıyor") } : job);
       } catch (reason) {
-        if (!alive) return;
-        setError(reason instanceof Error ? reason.message : "Model hazırlama durumu okunamadı.");
-      } finally {
-        if (alive) timer = window.setTimeout(() => void poll(), 850);
-      }
+        if (alive) setError(reason instanceof Error ? reason.message : "Model hazırlama durumu okunamadı.");
+      } finally { if (alive) timer = window.setTimeout(() => void poll(), 850); }
     };
     void poll();
     return () => { alive = false; if (timer) window.clearTimeout(timer); };
   }, [api, preloadJob?.id, preloadJob?.status, refreshModelStatus]);
 
-  const prepareModel = async () => {
-    setPreloadBusy(true);
-    setError("");
+  const prepareModel = async (): Promise<string | null> => {
+    setPreloadBusy(true); setError("");
     try {
       const queued = await api.post<JsonRecord>("/api/llm/hazirla", { llm_model: llmModel || undefined });
       if (typeof queued.is_id !== "string") throw new Error(String(queued.hata ?? "Model hazırlama işi başlatılamadı."));
-      try {
-        const me = await api.me();
-        const username = String(me.kullanici ?? "");
-        if (username) {
-          preloadStorageKey.current = `llm_is_llm_preload_${username}`;
-          localStorage.setItem(preloadStorageKey.current, queued.is_id);
-        }
-      } catch { /* A local reconnect hint is optional. */ }
-      setPreloadJob({ id: queued.is_id, status: "queued", message: queued.sira ? `Model hazırlama kuyruğunda · sıra ${queued.sira}` : "Model hazırlama kuyruğunda" });
-      setStatus("Model hazırlama kuyruğa alındı.");
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Model hazırlama başlatılamadı.");
-    } finally { setPreloadBusy(false); }
+      setPreloadJob({ id: queued.is_id, status: "queued", message: "Model hazırlama kuyruğunda" });
+      return queued.is_id;
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Model hazırlama başlatılamadı."); return null; }
+    finally { setPreloadBusy(false); }
+  };
+
+  const modelLoaded = runtimeStatus.llm?.saglik === "ok" && (!loadedModelId || loadedModelId === llmModel);
+
+  // Seçili model yüklü değilse yükler ve bitmesini bekler (prompt gönderimi de aynı yolu kullanır).
+  const ensureModelLoaded = async () => {
+    if (modelLoaded) return;
+    setStatus("Model yükleniyor…");
+    const target = llmModel;
+    const jobId = preloadJob?.id ?? await prepareModel();
+    if (!jobId) throw new Error("Model hazırlama başlatılamadı.");
+    for (let attempt = 0; attempt < 280; attempt++) {
+      if (cancelledRef.current) throw new Error("iptal edildi");
+      await new Promise(resolve => window.setTimeout(resolve, 850));
+      const data = await api.get<JsonRecord>(`/api/is/${encodeURIComponent(jobId)}`);
+      const state = toJobStatus(data.durum);
+      if (state === "done") { setLoadedModelId(target || null); await refreshModelStatus(); return; }
+      if (state === "error" || state === "cancelled") throw new Error(state === "cancelled" ? "Model hazırlama durduruldu." : String(data.hata ?? "Model hazırlanamadı."));
+    }
+    throw new Error("Model yükleme zaman aşımına uğradı.");
   };
 
   const cancelPreload = async () => {
@@ -345,186 +326,148 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
     catch (reason) { setError(reason instanceof Error ? reason.message : "Model hazırlama durdurulamadı."); }
   };
 
-  useEffect(() => {
-    let alive = true;
-    const reconnect = async () => {
-      if (reconnectRef.current) return;
-      let user = "";
-      let jobId = "";
-      try {
-        const me = await api.me();
-        user = String(me.kullanici ?? "");
-        if (!user) return;
-        const jobs = await api.get<JsonRecord>("/api/isler");
-        if (!alive) return;
-        const active = Array.isArray(jobs.isler) ? jobs.isler as JsonRecord[] : [];
-        const promptJobs = active.filter(job => job.tur === "llm_prompt" && (job.durum === "kuyrukta" || job.durum === "calisiyor"));
-        let savedId = "";
-        try { savedId = localStorage.getItem(`llm_is_llm_prompt_${user}`) ?? ""; } catch { /* storage may be disabled */ }
-        jobId = (savedId && promptJobs.some(job => job.is_id === savedId) ? savedId : String(promptJobs[promptJobs.length - 1]?.is_id ?? ""));
-        if (!jobId) return;
-        reconnectRef.current = true;
-        try { localStorage.setItem(`llm_is_llm_prompt_${user}`, jobId); } catch { /* storage may be disabled */ }
-        runner.current = true;
-        setQueueRunning(true);
-        setActiveJob({ id: jobId, status: "running", message: "Önceden başlatılan prompt işi izleniyor" });
-        const completed = await pollUntilDone(jobId, () => alive);
-        if (!alive) return;
-        if (completed.state === "done" && completed.data.sonuc) {
-          const nextResult = completed.data.sonuc as PromptResult;
-          setResult(nextResult);
-          setNegative(String(nextResult.negative ?? ""));
-          setStatus("Önceden başlatılan prompt işi tamamlandı.");
-          await loadHistory();
-        } else if (completed.state === "cancelled") {
-          setStatus("Önceden başlatılan prompt işi durduruldu.");
-        } else if (completed.state === "error") {
-          setError(String(completed.data.hata ?? "Önceden başlatılan prompt işi tamamlanamadı."));
-        }
-      } catch (reason) {
-        if (alive) setError(reason instanceof Error ? reason.message : "Önceki prompt işi izlenemedi.");
-      } finally {
-        if (alive) {
-          try { if (localStorage.getItem(`llm_is_llm_prompt_${user}`) === jobId) localStorage.removeItem(`llm_is_llm_prompt_${user}`); } catch { /* storage may be disabled */ }
-          setActiveJob(null);
-          setQueueRunning(false);
-          runner.current = false;
-        }
+  // ----- LLM çağrısı: /api/sohbet kuyruğu (sohbetle aynı hat, aynı düşünme davranışı) -----
+  const makeLlm = useCallback((refsSnapshot: PromptRef[]): LlmCallable => async (messages: LlmMessage[]) => {
+    if (cancelledRef.current) throw new Error("iptal edildi");
+    const payloadMessages = messages.map((message, index) => {
+      const isLastUser = index === messages.length - 1 && message.role === "user";
+      if (isLastUser && refsSnapshot.length) {
+        return { role: message.role, content: [{ type: "text", text: message.content }, ...refsSnapshot.map(ref => ({ type: "image_url", image_url: { url: `data:${ref.mime};base64,${ref.data}` } }))] };
       }
-    };
-    void reconnect();
-    return () => { alive = false; };
-  }, [api]);
+      return message;
+    });
+    const queued = await api.post<JsonRecord>("/api/sohbet", {
+      mesajlar: payloadMessages,
+      yaraticilik: creativity,
+      llm_model: llmModel || undefined,
+    });
+    if (typeof queued.is_id !== "string") throw new Error(String(queued.hata ?? "LLM işi başlatılamadı."));
+    const jobId = queued.is_id;
+    currentJobRef.current = jobId;
+    try {
+      for (;;) {
+        if (cancelledRef.current) throw new Error("iptal edildi");
+        const data = await api.get<JsonRecord>(`/api/is/${encodeURIComponent(jobId)}`);
+        const state = toJobStatus(data.durum);
+        const progress = data.ilerleme && typeof data.ilerleme === "object" ? data.ilerleme as JsonRecord : {};
+        setActiveMessage(String(progress.calisan ?? (state === "queued" ? "LLM kuyruğunda" : "Model yanıt veriyor")));
+        if (state === "done") {
+          const sonuc = (data.sonuc && typeof data.sonuc === "object" ? data.sonuc : {}) as JsonRecord;
+          return String(sonuc.yanit ?? sonuc.parca ?? "");
+        }
+        if (state === "cancelled") throw new Error("iptal edildi");
+        if (state === "error") throw new Error(String(data.hata ?? "Model yanıtı alınamadı."));
+        await new Promise(resolve => window.setTimeout(resolve, 850));
+      }
+    } finally {
+      if (currentJobRef.current === jobId) { currentJobRef.current = null; }
+    }
+  }, [api, creativity, llmModel]);
 
-  const addToQueue = () => {
-    setError("");
+  const stopBusy = async () => {
+    cancelledRef.current = true;
+    const id = currentJobRef.current;
+    if (id) { try { await api.post("/api/is/iptal", { is_id: id }); } catch { /* yok say */ } }
+    setStatus("Durdurma isteniyor…");
+  };
+
+  const resolvedProfile = resolvePromptProfile(profile, presetDefaults);
+
+  const effectiveAspectText = (pipelineAspect: string | null): string | null => {
+    if (aspectMode === "preset") return aspectPreset;
+    if (aspectMode === "custom") return simplifiedRatioText(aspectCustomW, aspectCustomH) || null;
+    return pipelineAspect;
+  };
+
+  const recordDims = (record: StudioRecord) => {
+    const parsed = record.aspect ? parseAspectRatio(record.aspect) : null;
+    if (!parsed) return undefined;
+    const dims = roundedDimsForRatio(parsed.w, parsed.h, 1024, 1024);
+    return { width: dims.width, height: dims.height };
+  };
+
+  // Üretilen prompt sunucu geçmişine de yazılır; böylece başka cihazda/tarayıcıda da görünür.
+  const saveServerHistory = (record: StudioRecord) => {
+    void api.post("/api/prompt-gecmisi/kaydet", {
+      mod: "fikir", metin: record.userPrompt, positive: record.en, positive_tr: record.tr || undefined,
+      negative: record.negative || undefined, tags: record.keywords, model_prompt_profile: record.profile,
+    }).catch(() => undefined);
+  };
+
+  const submit = async () => {
     const text = draft.trim();
-    if (!text && mode !== "birlestir") { setError(mode === "gorsel" ? "Görseldeki değişikliği yaz." : "Önce bir istek yaz."); return; }
-    if (mode === "gorsel" && refs.length < 1) { setError("Görsel düzenlemesi için bir referans fotoğraf ekle."); return; }
-    if (mode === "birlestir" && refs.length < 2) { setError("Görsel birleştirmek için iki referans ekle."); return; }
-    if (mode === "duzenle" && !initialPrompt.trim()) { setError("Düzenlenecek üretim promptu boş."); return; }
-    const items = Array.from({ length: Math.max(1, Math.min(10, Math.floor(repeat) || 1)) }, (_, index) => ({
-      id: `${Date.now()}-${index}-${Math.random().toString(36).slice(2, 7)}`,
-      mode, text, refs: [...refs],
-    }));
-    const next = [...pendingRef.current, ...items];
-    pendingRef.current = next;
-    setPending(next);
-    setDraft("");
-    setStatus(`${items.length} prompt sıraya eklendi.`);
-  };
-
-  const movePending = (id: string, direction: -1 | 1) => {
-    const next = [...pendingRef.current];
-    const index = next.findIndex((item) => item.id === id);
-    const target = index + direction;
-    if (index < 0 || target < 0 || target >= next.length) return;
-    [next[index], next[target]] = [next[target], next[index]];
-    pendingRef.current = next;
-    setPending(next);
-  };
-
-  const removePending = (id: string) => {
-    const next = pendingRef.current.filter((item) => item.id !== id);
-    pendingRef.current = next;
-    setPending(next);
-  };
-
-  const pollUntilDone = async (id: string, stillActive: () => boolean = () => true): Promise<{ state: JobStatus; data: JsonRecord }> => {
-    while (stillActive()) {
-      const data = await api.get<JsonRecord>(`/api/is/${encodeURIComponent(id)}`);
-      const state = toJobStatus(data.durum);
-      const progress = data.ilerleme && typeof data.ilerleme === "object" ? data.ilerleme as JsonRecord : {};
-      const message = String(progress.calisan ?? (state === "queued" ? `LLM kuyruğunda${data.sira ? ` · sıra ${data.sira}` : ""}` : "Prompt hazırlanıyor"));
-      if (stillActive()) setActiveJob({ id, status: state, message });
-      const current = data.sonuc && typeof data.sonuc === "object" ? data.sonuc as JsonRecord : {};
-      if (state === "done" || state === "error" || state === "cancelled") return { state, data: { ...data, sonuc: current } };
-      await new Promise((resolve) => window.setTimeout(resolve, 850));
-    }
-    return { state: "cancelled", data: {} };
-  };
-
-  const runQueue = async () => {
-    if (runner.current || pendingRef.current.length === 0) return;
-    runner.current = true;
-    setQueueRunning(true);
-    setError("");
-    let currentEditContext = editContextRef.current || suppliedEditContext;
-    let currentPrompt = initialPrompt;
-    let username = "";
-    try { username = String((await api.me()).kullanici ?? ""); } catch { /* queue still works if identity lookup is unavailable */ }
-    const taskKey = username ? `llm_is_llm_prompt_${username}` : "";
-    while (pendingRef.current.length) {
-      const [item, ...rest] = pendingRef.current;
-      pendingRef.current = rest;
-      setPending(rest);
-      try {
-        const effectiveProfile = resolvePromptProfile(profile, presetDefaults);
-        const queued = await api.post<JsonRecord>("/api/prompt-uret", buildRequest(item, effectiveProfile, llmModel, creativity, language, bbox, currentEditContext, currentPrompt));
-        if (typeof queued.is_id !== "string") throw new Error("Sunucu iş numarası döndürmedi.");
-        if (taskKey) { try { localStorage.setItem(taskKey, queued.is_id); } catch { /* storage may be disabled */ } }
-        setActiveJob({ id: queued.is_id, status: "queued", message: queued.sira ? `LLM kuyruğunda · sıra ${queued.sira}` : "Prompt hazırlanıyor" });
-        const completed = await pollUntilDone(queued.is_id);
-        if (taskKey) { try { if (localStorage.getItem(taskKey) === queued.is_id) localStorage.removeItem(taskKey); } catch { /* storage may be disabled */ } }
-        setActiveJob(null);
-        if (completed.state === "done") {
-          const nextResult = completed.data.sonuc as PromptResult;
-          setResult(nextResult);
-          setNegative(String(nextResult.negative ?? ""));
-          if (editMode && nextResult.positive) {
-            currentEditContext = `${currentEditContext}${currentEditContext ? "\n\n" : ""}İstek: ${item.text}\nDüzenlenmiş prompt: ${nextResult.positive}`;
-            currentPrompt = nextResult.positive;
-            editContextRef.current = currentEditContext;
-            setEditContext(currentEditContext);
-            onEditContextChange?.(currentEditContext);
-            onApply?.(nextResult);
-          }
-          setStatus("Prompt hazır.");
-          await loadHistory();
-        } else if (completed.state === "cancelled") {
-          setStatus("İş durduruldu; sıradaki prompt devam edecek.");
-        } else {
-          setError(String(completed.data.hata ?? "Prompt üretimi tamamlanamadı."));
-        }
-      } catch (reason) {
-        if (taskKey) { try { localStorage.removeItem(taskKey); } catch { /* storage may be disabled */ } }
-        setActiveJob(null);
-        setError(reason instanceof Error ? reason.message : "Prompt isteği gönderilemedi.");
+    if (!text || busy) return;
+    setBusy(true); setError(""); setStatus(""); cancelledRef.current = false;
+    const refsSnapshot = [...refs];
+    const llm = makeLlm(refsSnapshot);
+    try {
+      await ensureModelLoaded();
+      if (editModeOn) {
+        const base = selected?.en || initialPrompt;
+        if (!base.trim()) throw new Error("Düzenlenecek prompt yok. Önce bir prompt üret ya da üretim alanından prompt aç.");
+        const edited = await applyEditInstruction(llm, base, text);
+        const translated = await translatePrompt(llm, edited.en, text);
+        const nowTs = Date.now();
+        const updated: StudioRecord = selected && selected.en === base
+          ? { ...selected, en: edited.en, tr: translated.tr, keywords: translated.keywords.length ? translated.keywords : selected.keywords, aspect: translated.aspect ?? selected.aspect, events: [...selected.events, ...edited.events, { type: "translate", text: translated.tr, at: nowTs }] }
+          : { id: `rec-${nowTs}`, userPrompt: text, en: edited.en, tr: translated.tr, keywords: translated.keywords, aspect: translated.aspect, negative, events: [{ type: "user", text: `(düzenleme) ${text}`, at: nowTs }, ...edited.events], profile: resolvedProfile, createdAt: nowTs };
+        persistRecords([updated, ...records.filter(item => item.id !== updated.id)].slice(0, 50));
+        saveServerHistory(updated);
+        setSelectedId(updated.id);
+        setStatus(edited.errors.length ? "Düzenleme kısmen uygulandı; ayrıntılar geçmişte." : "Prompt düzenlendi.");
+      } else {
+        const out = await runPromptPipeline(llm, text, {
+          plan: planned,
+          fidelity,
+          profileHint: resolvedProfile === "general" ? undefined : resolvedProfile,
+        });
+        const record: StudioRecord = {
+          id: `rec-${Date.now()}`,
+          userPrompt: text,
+          en: out.en,
+          tr: out.tr,
+          keywords: out.keywords,
+          aspect: effectiveAspectText(out.aspect),
+          negative,
+          plan: out.plan,
+          events: out.events,
+          error: out.error,
+          profile: resolvedProfile,
+          createdAt: Date.now(),
+        };
+        persistRecords([record, ...records].slice(0, 50));
+        saveServerHistory(record);
+        setSelectedId(record.id);
+        setStatus(out.error ? out.error : "Prompt hazır.");
+        void loadHistory("");
       }
+      setDraft("");
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : "Prompt üretilemedi.";
+      if (message.includes("iptal")) setStatus("İstek durduruldu.");
+      else setError(message);
+    } finally {
+      setBusy(false);
+      setActiveMessage("");
     }
-    setQueueRunning(false);
-    runner.current = false;
   };
 
-  const cancelActive = async () => {
-    if (!activeJob) return;
-    setActiveJob({ ...activeJob, status: "stopping", message: "Durduruluyor…" });
-    try { await api.post("/api/is/iptal", { is_id: activeJob.id }); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "Prompt durdurulamadı."); }
-  };
-
-  const addImageFile = async (index: number, file: File) => {
+  // ----- referanslar -----
+  const addRefFile = async (file: File) => {
     setError("");
     try {
       const dataUrl = await bytesToData(file);
       const [header, data] = dataUrl.split(",", 2);
       const mime = /data:([^;]+)/.exec(header)?.[1] || file.type || "image/jpeg";
-      setRefs((current) => { const next = [...current]; next[index] = { name: file.name, mime, data, preview: dataUrl }; return next; });
+      setRefs(current => [...current.slice(-1), { name: file.name, mime, data, preview: dataUrl }].slice(-2));
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Görsel eklenemedi."); }
-    finally { const input = fileInputs.current[index]; if (input) input.value = ""; }
   };
 
-  const addImages = async (index: number, files: FileList | null) => {
-    const file = files?.[0];
-    if (file) await addImageFile(index, file);
-  };
-
-  const removeImage = (index: number) => setRefs((current) => current.filter((_, itemIndex) => itemIndex !== index));
+  const removeRef = (index: number) => setRefs(current => current.filter((_, i) => i !== index));
 
   const openLibrary = async () => {
-    const opening = !libraryOpen;
-    setLibraryOpen(opening);
-    if (!opening) return;
+    setLibraryOpen(true);
+    setToolsOpen(false);
     setLibraryLoading(true);
     setError("");
     try {
@@ -535,24 +478,90 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
   };
 
   const addLibraryImage = async (image: { ad: string; url: string }) => {
-    const slot = refs[0] ? (refs[1] ? 0 : 1) : 0;
     try {
       const response = await fetch(image.url, { credentials: "same-origin", cache: "no-store" });
       if (!response.ok) throw new Error("Kütüphane görseli yüklenemedi.");
       const blob = await response.blob();
-      const file = new File([blob], image.ad, { type: blob.type || "image/jpeg" });
-      await addImageFile(slot, file);
+      await addRefFile(new File([blob], image.ad, { type: blob.type || "image/jpeg" }));
       setLibraryOpen(false);
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Kütüphane görseli yüklenemedi."); }
   };
 
-  const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    if ((event.clipboardData.getData("text/plain") || "").trim()) return;
-    const file = Array.from(event.clipboardData.items).map((item) => item.getAsFile()).find((item) => !!item && item.type.startsWith("image/"));
+  const onPaste = (event: ClipboardEvent<HTMLElement>) => {
+    const file = Array.from(event.clipboardData.files ?? []).find(item => item.type.startsWith("image/"))
+      ?? Array.from(event.clipboardData.items).map(item => item.getAsFile()).find(item => !!item && item.type.startsWith("image/"));
     if (!file) return;
     event.preventDefault();
-    const slot = refs[0] ? (refs[1] ? 0 : 1) : 0;
-    void addImageFile(slot, file);
+    void addRefFile(file);
+  };
+
+  // ----- kayıt işlemleri -----
+  const toPromptResult = (record: StudioRecord): PromptResult => {
+    const dims = recordDims(record);
+    return {
+      positive: record.en,
+      positive_tr: record.tr,
+      negative: record.negative,
+      tags: record.keywords,
+      ...(dims ?? {}),
+      ...(record.aspect ? { aspect: record.aspect } : {}),
+    };
+  };
+
+  const applyRecord = (record: StudioRecord) => {
+    onApply?.(toPromptResult(record));
+    setStatus("Prompt üretim alanına aktarıldı.");
+  };
+
+  const quickGenerateRecord = (record: StudioRecord) => {
+    if (!onQuickGenerate) { applyRecord(record); return; }
+    onQuickGenerate(toPromptResult(record), refs.map(dataUrlToFile));
+    setStatus("Prompt ve referanslar üretime gönderildi.");
+  };
+
+  const copyRecord = async (record: StudioRecord) => {
+    try {
+      await navigator.clipboard.writeText(`EN: ${record.en}\nTR: ${record.tr}\nKEYWORDS: ${record.keywords.join(", ")}${record.negative ? `\nNEGATIVE: ${record.negative}` : ""}`);
+      setStatus("Prompt panoya kopyalandı.");
+    } catch { setError("Panoya kopyalama izni verilmedi."); }
+  };
+
+  const savePreset = async () => {
+    const record = selected;
+    if (!record?.en || !saveName.trim()) { setSaveStatus("Önce bir ad yaz."); return; }
+    try {
+      const defaults = presetDefaults === undefined
+        ? { model: "z_image", workflow: "otomatik", steps: 9, cfg: 1, sampler: "euler", width: 1024, height: 1024, max_side: 1536 }
+        : presetDefaults;
+      const dims = recordDims(record);
+      await api.post("/api/promptlar", { ad: saveName.trim(), prompt: record.en, negative: record.negative, ...defaults, ...(dims ?? {}) });
+      setSaveName("");
+      setSaveStatus("Prompt kayıtlarına eklendi.");
+      await loadPresets();
+    } catch (reason) { setSaveStatus(reason instanceof Error ? reason.message : "Prompt kaydedilemedi."); }
+  };
+
+  const applyPreset = (preset: SavedPromptPreset) => {
+    const savedPrompt = String(preset.prompt ?? "");
+    const savedNegative = String(preset.negative ?? "");
+    const record: StudioRecord = {
+      id: `preset-${preset.ad}`, userPrompt: preset.ad, en: savedPrompt, tr: "", keywords: [],
+      aspect: preset.width && preset.height ? simplifiedRatioText(Number(preset.width), Number(preset.height)) : null,
+      negative: savedNegative, events: [{ type: "apply", text: "Kayıtlı hazır prompt uygulandı", at: Date.now() }],
+      profile: String(preset.model ?? "general"), createdAt: Date.now(),
+    };
+    persistRecords([record, ...records.filter(item => item.id !== record.id)].slice(0, 50));
+    setSelectedId(record.id);
+    onApply?.({ ...preset, positive: savedPrompt, negative: savedNegative });
+    setStatus(`“${preset.ad}” kaydı üretim alanına uygulandı.`);
+  };
+
+  const deletePreset = async (preset: SavedPromptPreset) => {
+    try {
+      await api.post("/api/promptlar/sil", { ad: preset.ad });
+      setPresets(current => current.filter(item => item.ad !== preset.ad));
+      setStatus(`“${preset.ad}” kaydı silindi.`);
+    } catch (reason) { setPresetError(reason instanceof Error ? reason.message : "Kayıt silinemedi."); }
   };
 
   const toggleFavorite = async (entry: HistoryEntry) => {
@@ -567,7 +576,7 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
     if (!window.confirm("Bu prompt kaydı silinsin mi?")) return;
     try {
       await api.post("/api/prompt-gecmisi/sil", { id: entry.id });
-      setHistory((current) => current.filter((item) => item.id !== entry.id));
+      setHistory(current => current.filter(item => item.id !== entry.id));
       setStatus("Prompt geçmişinden silindi.");
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Kayıt silinemedi."); }
   };
@@ -582,116 +591,137 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Geçmiş temizlenemedi."); }
   };
 
-  const applyResult = (value: PromptResult) => {
-    onApply?.({ ...value, negative });
-    setStatus(editMode ? "Düzenleme üretim promptuna uygulandı." : "Prompt üretim alanına aktarıldı.");
+  const selectServerEntry = (entry: HistoryEntry) => {
+    const record: StudioRecord = {
+      id: `srv-${entry.id}`,
+      userPrompt: String(entry.metin ?? ""),
+      en: String(entry.positive ?? ""),
+      tr: String(entry.positive_tr ?? entry.caption_tr ?? ""),
+      keywords: Array.isArray(entry.tags) ? entry.tags : [],
+      aspect: null,
+      negative: String(entry.negative ?? ""),
+      events: [
+        ...(entry.metin ? [{ type: "user" as const, text: String(entry.metin), at: 0 }] : []),
+        ...(entry.positive ? [{ type: "gen" as const, text: String(entry.positive), at: 0 }] : []),
+        ...(entry.positive_tr ? [{ type: "translate" as const, text: String(entry.positive_tr), at: 0 }] : []),
+      ],
+      profile: String(entry.model_prompt_profile ?? "general"),
+      createdAt: entry.tarih ? Date.parse(String(entry.tarih)) || Date.now() : Date.now(),
+      serverEntryId: entry.id,
+    };
+    setRecords(current => current.some(item => item.id === record.id) ? current : [record, ...current].slice(0, 50));
+    setSelectedId(record.id);
+    setHistoryOpen(false);
   };
 
-  const quickGenerate = () => {
-    if (!result?.positive) return;
-    if (!onQuickGenerate) { applyResult(result); return; }
-    onQuickGenerate({ ...result, negative }, refs.map(dataUrlToFile));
-    setStatus("Prompt ve referanslar üretime gönderildi.");
-  };
-
-  const savePreset = async () => {
-    if (!result?.positive || !saveName.trim()) { setSaveStatus("Önce bir ad yaz."); return; }
+  const openRecordImages = async (record: StudioRecord) => {
+    setImagesOpen(true);
+    setImagesLoading(true);
     try {
-      const defaults = presetDefaults === undefined
-        ? { model: "z_image", workflow: "otomatik", steps: 9, cfg: 1, sampler: "euler", width: 1024, height: 1024, max_side: 1536 }
-        : presetDefaults;
-      await api.post("/api/promptlar", { ad: saveName.trim(), prompt: result.positive, negative, ...defaults });
-      setSaveName("");
-      setSaveStatus("Prompt kayıtlarına eklendi.");
-      await loadPresets();
-    } catch (reason) { setSaveStatus(reason instanceof Error ? reason.message : "Prompt kaydedilemedi."); }
+      const queries = [...new Set([record.en, record.tr, record.userPrompt].filter(Boolean))];
+      const byUrl = new Map<string, { url: string; thumb?: string; prompt?: string }>();
+      for (const q of queries) {
+        const data = await api.get<JsonRecord>(`/api/gecmis?sayfa=1&adet=60&q=${encodeURIComponent(q)}`);
+        const items = Array.isArray(data.kayitlar) ? data.kayitlar as Array<{ url?: string; thumb?: string; prompt?: string }> : [];
+        for (const item of items) {
+          if (!item.url) continue;
+          const promptText = String(item.prompt ?? "");
+          if (promptText && ![record.en, record.tr, record.userPrompt].some(text => text && promptText === text)) continue;
+          byUrl.set(item.url, { url: item.url, thumb: item.thumb, prompt: promptText });
+        }
+      }
+      setRecordImages([...byUrl.values()]);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Görseller yüklenemedi."); }
+    finally { setImagesLoading(false); }
   };
 
   const [historyOpen, setHistoryOpen] = useState(false);
   const active = useWorkspaceActive("studio");
   useOverlayScrollLock(historyOpen && active, "(max-width: 540px)");
   const swipeHistory = useSwipeToClose(() => setHistoryOpen(false));
-  const historyItems = history.filter((item) => !favoritesOnly || item.yildiz);
-  const historyPerPage = 12;
-  const historyPageCount = Math.max(1, Math.ceil(historyItems.length / historyPerPage));
-  const visibleHistory = historyItems.slice((Math.min(historyPage, historyPageCount) - 1) * historyPerPage, Math.min(historyPage, historyPageCount) * historyPerPage);
-  useEffect(() => {
-    if (historyPage > historyPageCount) setHistoryPage(historyPageCount);
-  }, [historyPage, historyPageCount]);
 
-  const copyResult = async () => {
-    if (!result) return;
-    try {
-      await navigator.clipboard.writeText(`EN: ${result.positive ?? ""}\nTR: ${result.positive_tr ?? ""}${negative ? `\nNEGATIVE: ${negative}` : ""}`);
-      setStatus("Prompt panoya kopyalandı.");
-    } catch { setError("Panoya kopyalama izni verilmedi."); }
-  };
+  const localFiltered = records.filter(record => {
+    if (favoritesOnly) return false;
+    if (!historySearch.trim()) return true;
+    const q = historySearch.toLowerCase();
+    return [record.en, record.tr, record.userPrompt, record.keywords.join(" ")].some(text => text.toLowerCase().includes(q));
+  });
+  const serverFiltered = history.filter(item => !favoritesOnly || item.yildiz);
+  const historyPerPage = 12;
+  const historyPageCount = Math.max(1, Math.ceil(serverFiltered.length / historyPerPage));
+  const visibleServer = serverFiltered.slice((Math.min(historyPage, historyPageCount) - 1) * historyPerPage, Math.min(historyPage, historyPageCount) * historyPerPage);
+  useEffect(() => { if (historyPage > historyPageCount) setHistoryPage(historyPageCount); }, [historyPage, historyPageCount]);
+
+  const previewUrls = refs.map(ref => ref.preview);
+  const statusText = error || (busy ? activeMessage || "Prompt hazırlanıyor" : status);
 
   return <section className="prompt-studio" aria-label="Prompt stüdyosu">
-    <WorkspaceHeader section="studio"><button type="button" onClick={() => setHistoryOpen(true)}>Geçmiş</button><select aria-label="Prompt LLM modeli" value={llmModel} onChange={(event) => setLlmModel(event.target.value)}>{!llms.length && <option value="">Model bilgisi yükleniyor</option>}{llms.map(item => <option key={item.id} value={item.id}>{item.ad}{item.hazir ? "" : " · kurulu değil"}</option>)}</select></WorkspaceHeader>
-    <div className="prompt-studio__model-tools">
-        <div className="prompt-model-status" role="status" aria-live="polite">
-          <span>{runtimeStatus.llm?.canli ? `LLM açık${runtimeStatus.llm.saglik ? ` · ${runtimeStatus.llm.saglik}` : ""}` : "LLM kapalı"}{runtimeStatus.llm?.ctx ? ` · bağlam ${runtimeStatus.llm.ctx}` : ""}{runtimeStatus.llm?.ngl !== undefined ? ` · GPU katmanı ${runtimeStatus.llm.ngl}` : ""}{runtimeStatus.vram_bos_mb != null ? ` · ${runtimeStatus.vram_bos_mb} MB boş VRAM` : ""}{runtimeStatus.llm?.yukleme_ms ? ` · son yükleme ${(runtimeStatus.llm.yukleme_ms / 1000).toFixed(1)} sn` : ""}</span>
-          <button className="prompt-icon-btn" type="button" aria-label="LLM durumunu yenile" onClick={() => void refreshModelStatus().catch((reason) => setError(reason instanceof Error ? reason.message : "LLM durumu okunamadı."))}><RefreshCw size={14}/></button>
-          {preloadJob ? <button className="prompt-secondary" type="button" onClick={() => void cancelPreload()} disabled={preloadJob.status === "stopping"}><X size={14}/> Model hazırlığını durdur</button> : <button className="prompt-secondary" type="button" onClick={() => void prepareModel()} disabled={preloadBusy || runtimeStatus.llm?.saglik === "ok" || runtimeStatus.llm?.uretim_suruyor === true || runtimeStatus.uretim_suruyor === true || !llmModel}>{preloadBusy ? "Hazırlanıyor…" : runtimeStatus.llm?.saglik === "ok" ? "Model hazır" : "Modeli hazırla"}</button>}
-        </div>
-        {preloadJob && <p className="prompt-model-job" role="status"><LoaderCircle size={13} className="prompt-spinner"/>{preloadJob.message}</p>}
-      </div>
+    <WorkspaceHeader section="studio">
+      <button type="button" className="prompt-icon-btn" aria-label="Geçmiş" title="Geçmiş" onClick={() => setHistoryOpen(true)}><History size={16}/></button>
+      <select className="prompt-studio__llm-select" aria-label="Prompt LLM modeli" value={llmModel} onChange={event => setLlmModel(event.target.value)}>{!llms.length && <option value="">Model bilgisi yükleniyor</option>}{llms.map(item => <option key={item.id} value={item.id}>{item.ad}{item.hazir ? "" : " · kurulu değil"}</option>)}</select>
+      <button type="button" className={`prompt-model-toggle${modelLoaded ? " is-loaded" : ""}`}
+        aria-label={modelLoaded ? "Model yüklü" : preloadJob ? "Model yüklemesini durdur" : "Modeli yükle"}
+        title={modelLoaded ? "Model yüklü" : preloadJob ? "Model yüklemesini durdur" : "Seçili modeli yükle"}
+        disabled={!llmModel || (preloadBusy && !preloadJob) || runtimeStatus.uretim_suruyor === true}
+        onClick={() => void (preloadJob ? cancelPreload() : modelLoaded ? refreshModelStatus().catch(() => undefined) : prepareModel())}>
+        {preloadJob || preloadBusy ? <LoaderCircle size={16} className="prompt-spinner"/> : modelLoaded ? <Check size={16}/> : <Download size={16}/>}
+      </button>
+    </WorkspaceHeader>
 
     <div className="prompt-studio__layout">
       <main className="prompt-studio__editor">
-        <section className="prompt-card" aria-label="Prompt isteği">
-          <div className="prompt-card__top"><div><p className="eyebrow">İSTEK</p><h2>{editMode ? "Mevcut promptu düzenle" : "Yeni prompt hazırla"}</h2></div><span className="prompt-mode-badge">✳ {mode}</span></div>
-          {editMode && <div className="prompt-current"><span>Üretim promptu</span><p>{initialPrompt || "Henüz prompt yok."}</p></div>}
-          {editMode && editContext && <details className="prompt-details"><summary>Bu üretimdeki düzenleme bağlamı</summary><p>{editContext}</p></details>}
-          <div className="prompt-fields">
-            <label className="prompt-field">Çalışma biçimi<select value={mode} onChange={(event) => setMode(event.target.value as PromptMode)}>
-              <option value="fikir">Fikirden prompt</option><option value="gorsel">Görsel düzenleme</option><option value="birlestir">İki görseli birleştir</option><option value="video">Video sahnesi</option><option value="duzenle">Mevcut promptu düzenle</option><option value="ceviri">Prompt çevirisi</option>
-            </select></label>
-            <label className="prompt-field">Sistem promptu<select value={profile} onChange={(event) => setProfile(event.target.value as PromptProfile)}>{PROFILE_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
-          </div>
-          <p className="prompt-helper" role="status">{profile === "auto" ? `Otomatik seçim: ${PROFILE_OPTIONS.find(([value]) => value === resolvePromptProfile(profile, presetDefaults))?.[1]} · üretim modelini değiştirmez.` : `${PROFILE_OPTIONS.find(([value]) => value === profile)?.[1]} prompt yönergesi kullanılır.`}</p>
-          <div className="prompt-ref-grid">
-            {[0, 1].map((index) => <div className={`prompt-ref${refs[index] ? " prompt-ref--filled" : ""}`} key={index}>
-              <input ref={(element) => { fileInputs.current[index] = element; }} type="file" accept="image/jpeg,image/png,image/webp" hidden onChange={(event) => void addImages(index, event.target.files)}/>
-              {refs[index] ? <><img src={refs[index].preview} alt={`Referans ${index + 1}: ${refs[index].name}`}/><span>{refs[index].name}</span><button className="prompt-icon-btn" aria-label={`Referans ${index + 1} fotoğrafını kaldır`} onClick={() => removeImage(index)}><X size={14}/></button></> : <button className="prompt-ref__add" onClick={() => fileInputs.current[index]?.click()}><span aria-hidden="true">＋</span><span>Referans {index + 1}</span><small>Fotoğraf ekle</small></button>}
-            </div>)}
-          </div>
-          <div className="prompt-ref-actions"><button className="prompt-secondary" type="button" onClick={() => void openLibrary()}>{libraryOpen ? "Kütüphaneyi kapat" : "Kütüphaneden görsel ekle"}</button>{refs.length > 0 && <span>{refs.length}/2 referans</span>}</div>
-          {libraryOpen && <div className="prompt-library" role="dialog" aria-label="Kütüphaneden referans görseli seç">{libraryLoading ? <p>Görseller yükleniyor…</p> : library.length ? library.map(image => <button type="button" key={image.ad} onClick={() => void addLibraryImage(image)}><img src={image.thumb || image.url} alt=""/><span>{image.ad}</span></button>) : <p>Kütüphanede görsel yok.</p>}</div>}
-          <label className="prompt-field prompt-field--wide">İsteğin<textarea value={draft} onPaste={onPaste} onChange={(event) => setDraft(event.target.value)} rows={4} placeholder={mode === "video" ? "Sahneyi, hareketi ve kamera davranışını anlat…" : mode === "gorsel" ? "Fotoğrafta ne değişsin?" : mode === "duzenle" ? "Mevcut promptta neyi değiştirelim?" : "Ne üretmek istiyorsun?"}/></label>
-          <div className="prompt-options">
-            <label>Çıktı dili<select value={language} onChange={(event) => setLanguage(event.target.value)}><option value="en">İngilizce</option><option value="tr">Türkçe</option></select></label>
-            <label>Yaratıcılık<input type="number" min={0.2} max={1.2} step={0.1} value={creativity} onChange={(event) => setCreativity(Math.min(1.2, Math.max(0.2, Number(event.target.value))))}/></label>
-            <label>Prompt sayısı<input type="number" min={1} max={10} step={1} value={repeat} onChange={(event) => setRepeat(Math.min(10, Math.max(1, Number(event.target.value))))}/></label>
-          </div>
-          {profile === "flux3" && <label className="prompt-check"><input type="checkbox" checked={bbox} onChange={(event) => setBbox(event.target.checked)}/><span><strong>Flux bbox yerleşim tablosu</strong><small>Çıktıya nesne kutularını ekler; ana JSON alanları değişmez.</small></span></label>}
-          {error && <p className="prompt-error" role="alert">{error}</p>}
-          {status && <p className="prompt-status" role="status">{status}</p>}
-          <div className="prompt-actions">
-            {queueRunning ? <button className="prompt-primary" onClick={() => void cancelActive()} disabled={!activeJob || activeJob.status === "stopping"}><X size={15}/> Aktif işi durdur</button> : <button className="prompt-secondary" onClick={addToQueue}>＋ Sıraya ekle</button>}
-            {!queueRunning && <button className="prompt-primary" onClick={() => void runQueue()} disabled={pending.length === 0}>✳ Kuyruğu başlat{pending.length ? ` · ${pending.length}` : ""}</button>}
-          </div>
+        <section className="studio-record" aria-label="Seçili prompt">
+          {selected ? <>
+            {selected.error && <p className="prompt-error" role="alert">{selected.error}</p>}
+            <div className="studio-record__block"><span>Prompt (EN)</span><p lang="en">{selected.en}</p></div>
+            {!!selected.tr && <div className="studio-record__block"><span>Prompt (TR)</span><p>{selected.tr}</p></div>}
+            {!!selected.keywords.length && <div className="prompt-tags">{selected.keywords.map(tag => <span key={tag}>{tag}</span>)}</div>}
+            <p className="studio-record__meta">{[selected.aspect ? `Oran ${selected.aspect}` : "", selected.profile, new Date(selected.createdAt).toLocaleString("tr-TR")].filter(Boolean).join(" · ")}</p>
+            {!!selected.plan && <details className="prompt-details"><summary>Üretim planı</summary><p>{selected.plan}</p></details>}
+            <label className="prompt-field prompt-field--wide">Negatif prompt<textarea rows={2} value={negative} onChange={event => setNegative(event.target.value)} placeholder="İsteğe bağlı"/></label>
+            <div className="prompt-actions">
+              <button className="prompt-primary" type="button" onClick={() => quickGenerateRecord(selected)}>✳ Üret</button>
+              <button className="prompt-secondary" type="button" onClick={() => applyRecord(selected)}><Check size={15}/> Üretime aktar</button>
+              <button className="prompt-secondary" type="button" onClick={() => void copyRecord(selected)}><Copy size={14}/> Kopyala</button>
+              <button className="prompt-secondary" type="button" onClick={() => setEventsOpen(true)}><History size={14}/> Düzenleme geçmişi</button>
+              <button className="prompt-secondary" type="button" onClick={() => void openRecordImages(selected)}><Images size={14}/> Görselleri</button>
+            </div>
+            <div className="prompt-save"><input value={saveName} onChange={event => setSaveName(event.target.value)} placeholder="Prompt kayıt adı" aria-label="Prompt kayıt adı"/><button className="prompt-secondary" type="button" onClick={() => void savePreset()}>Kaydet</button>{saveStatus && <span role="status">{saveStatus}</span>}</div>
+          </> : <div className="studio-empty"><p className="eyebrow">PROMPT STÜDYOSU</p><h2>Yeni prompt hazırla</h2><p>İsteğini yaz; İngilizce prompt, Türkçesi, anahtar kelimeler ve önerilen oran üretilsin.</p></div>}
         </section>
 
-        {(pending.length > 0 || activeJob) && <section className="prompt-queue" aria-label="Prompt kuyruğu">
-          <div className="prompt-card__top"><div><p className="eyebrow">İŞ KUYRUĞU</p><h2>{activeJob ? "İşleniyor" : "Bekleyen promptlar"}</h2></div>{activeJob && <span className="prompt-job"><LoaderCircle size={13} className="prompt-spinner"/>{activeJob.message}</span>}</div>
-          {pending.map((item, index) => <div className="prompt-queue-item" key={item.id}><span className="prompt-queue-item__number">{index + 1}</span><span className="prompt-queue-item__text">{item.text || `${item.refs.length} referans görsel`}</span><button className="prompt-icon-btn" onClick={() => movePending(item.id, -1)} aria-label="Promptu yukarı taşı" disabled={index === 0 || queueRunning}><ArrowUp size={14}/></button><button className="prompt-icon-btn" onClick={() => movePending(item.id, 1)} aria-label="Promptu aşağı taşı" disabled={index === pending.length - 1 || queueRunning}>↓</button><button className="prompt-icon-btn" onClick={() => removePending(item.id)} aria-label="Promptu kuyruktan kaldır" disabled={queueRunning}>×</button></div>)}
-        </section>}
-
-        {result && <section className="prompt-result" aria-live="polite"><div className="prompt-card__top"><div><p className="eyebrow">SONUÇ</p><h2>Hazır prompt</h2></div><span className="prompt-result__meta">{result.sure_ms ? `${(result.sure_ms / 1000).toFixed(1)} sn` : ""}{result.token ? ` · ${result.token} token` : ""}</span></div>
-          <label className="prompt-field prompt-field--wide">Prompt<textarea rows={5} value={result.positive ?? ""} readOnly/></label>
-          {result.positive_tr && <details className="prompt-details"><summary>Türkçe prompt</summary><p>{result.positive_tr}</p></details>}
-          <label className="prompt-field prompt-field--wide">Negatif prompt<textarea rows={2} value={negative} onChange={(event) => setNegative(event.target.value)} placeholder="İsteğe bağlı"/></label>
-          {result.caption_tr && <p className="prompt-caption">{result.caption_tr}</p>}
-          {!!result.tags?.length && <div className="prompt-tags">{result.tags.map((tag) => <span key={tag}>{tag}</span>)}</div>}
-          {result.uyari && <p className="prompt-warning">{result.uyari}</p>}
-          <div className="prompt-actions"><button className="prompt-primary" onClick={() => applyResult(result)}><Check size={15}/>{editMode ? "Düzenlemeyi uygula" : "Üretime aktar"}</button>{onQuickGenerate && <button className="prompt-primary" onClick={quickGenerate}>✳ Hızlı üret</button>}<button className="prompt-secondary" onClick={() => void copyResult()}>⧉ Kopyala</button></div>
-          <div className="prompt-save"><input value={saveName} onChange={(event) => setSaveName(event.target.value)} placeholder="Prompt kayıt adı" aria-label="Prompt kayıt adı"/><button className="prompt-secondary" onClick={() => void savePreset()}>Kaydet</button>{saveStatus && <span role="status">{saveStatus}</span>}</div>
-        </section>}
+        <section className={`composer studio-composer${promptFocused ? " composer--prompt-focused" : ""}`} aria-label="Prompt üretim kutusu" onPaste={onPaste}>
+          {refs.length > 0 && <div className="production-references" aria-label="Referans görselleri">{refs.map((ref, index) => <div className="production-reference has-file" key={`${ref.name}-${index}`}><img src={previewUrls[index]} alt={`${index + 1}. referans önizlemesi`}/><span className="production-reference__num">{index + 1}</span><button type="button" className="production-reference__remove" aria-label={`${index + 1}. referansı kaldır`} disabled={busy} onClick={() => removeRef(index)}><X size={11}/></button></div>)}</div>}
+          <div className="composer__bar">
+            <div className="composer-tools-stack">
+              {toolsOpen && <div className="composer-tools-column">
+                <button type="button" className={`pill-btn${editModeOn ? " is-active" : ""}`} aria-label="Prompt düzenleme modu" title="Prompt düzenleme modu" aria-pressed={editModeOn} onMouseDown={event => event.preventDefault()} onClick={() => setEditModeOn(value => !value)}><PenLine size={16}/></button>
+                <button type="button" className="pill-btn" aria-label="Üretim ayarları" title="Üretim ayarları" onMouseDown={event => event.preventDefault()} onClick={() => { setToolsOpen(false); setSettingsOpen(true); }}><SlidersHorizontal size={16}/></button>
+                <div className="composer-menu-wrap">
+                  <button type="button" className="pill-btn" aria-label="Referans ekle" title="Referans ekle" aria-expanded={refSubOpen} onMouseDown={event => event.preventDefault()} onClick={() => setRefSubOpen(value => !value)}>+</button>
+                  {refSubOpen && <div className="studio-popover">
+                    <button type="button" onMouseDown={event => event.preventDefault()} onClick={() => { setRefSubOpen(false); fileInputRef.current?.click(); }}><ImageIcon size={15}/> Fotoğraf seç</button>
+                    <button type="button" onMouseDown={event => event.preventDefault()} onClick={() => { setRefSubOpen(false); void openLibrary(); }}><Images size={15}/> Kütüphaneden seç</button>
+                  </div>}
+                </div>
+              </div>}
+              <button type="button" className="pill-btn composer-tools-toggle" aria-label="Ek seçenekler" title="Ek seçenekler" aria-expanded={toolsOpen} onMouseDown={event => event.preventDefault()} onClick={() => { setToolsOpen(value => !value); setRefSubOpen(false); }}>⋯</button>
+            </div>
+            <label className="sr-only" htmlFor="studio-prompt">Prompt isteği</label>
+            <textarea id="studio-prompt" value={draft} onChange={event => setDraft(event.target.value)} onFocus={() => setPromptFocused(true)} onBlur={() => setPromptFocused(false)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void submit(); } }} rows={promptFocused ? 4 : 1} placeholder={editModeOn ? "Promptu nasıl değiştireyim? (örn. ikinci cümleyi sil, rengi değiştir…)" : "Ne üretmek istiyorsun?"} />
+            <input ref={fileInputRef} className="composer-file-input" type="file" accept="image/jpeg,image/png,image/webp" aria-label="Referans fotoğrafı seç" onChange={event => { const file = event.target.files?.[0]; if (file) void addRefFile(file); event.currentTarget.value = ""; }}/>
+            <div className="composer-actions-stack">
+              <button type="button" className="send-button composer-send" onMouseDown={event => event.preventDefault()} onClick={() => void submit()} disabled={!draft.trim()} aria-label={editModeOn ? "Düzenlemeyi uygula" : "Prompt üret"}><ArrowUp size={16}/></button>
+              <button type="button" className="send-button send-button--stop composer-stop" onMouseDown={event => event.preventDefault()} onClick={() => void stopBusy()} disabled={!busy} aria-label="Durdur"><Square size={13} fill="currentColor"/></button>
+            </div>
+          </div>
+          {(error || statusText) && <div className={`composer__status${error ? " is-error" : ""}`} role={error ? "alert" : "status"}><span className={busy ? "is-active" : ""}/><span className="composer__status-text">{statusText}</span></div>}
+        </section>
       </main>
 
-      <aside {...swipeHistory} className={`prompt-history${historyOpen ? " prompt-history--open" : ""}`} aria-label="Kayıtlar ve prompt geçmişi" aria-hidden={!historyOpen} inert={!historyOpen}><div className="prompt-history-toolbar"><button type="button" className="prompt-icon-btn" onClick={() => setHistoryOpen(false)} aria-label="Geçmişi kapat"><X size={17}/></button><input className="prompt-history__search" value={historySearch} onChange={(event) => { setHistorySearch(event.target.value); setHistoryPage(1); void loadHistory(event.target.value); }} placeholder="Prompt ara…" aria-label="Prompt geçmişinde ara"/><button type="button" className="prompt-icon-btn" aria-label="Yalnızca favoriler" aria-pressed={favoritesOnly} onClick={() => { setFavoritesOnly(value => !value); setHistoryPage(1); }}>{favoritesOnly ? "★" : "☆"}</button><button type="button" className="prompt-icon-btn" aria-label="Tüm geçmişi sil" onClick={() => void clearHistory()}>×</button></div>
+      <aside {...swipeHistory} className={`prompt-history${historyOpen ? " prompt-history--open" : ""}`} aria-label="Kayıtlar ve prompt geçmişi" aria-hidden={!historyOpen} inert={!historyOpen}>
+        <div className="prompt-history-toolbar"><button type="button" className="prompt-icon-btn" onClick={() => setHistoryOpen(false)} aria-label="Geçmişi kapat"><X size={17}/></button><input className="prompt-history__search" value={historySearch} onChange={event => { setHistorySearch(event.target.value); setHistoryPage(1); void loadHistory(event.target.value); }} placeholder="Prompt ara…" aria-label="Prompt geçmişinde ara"/><button type="button" className="prompt-icon-btn" aria-label="Yalnızca favoriler" aria-pressed={favoritesOnly} onClick={() => { setFavoritesOnly(value => !value); setHistoryPage(1); }}>{favoritesOnly ? "★" : "☆"}</button><button type="button" className="prompt-icon-btn" aria-label="Tüm geçmişi sil" onClick={() => void clearHistory()}>×</button></div>
+
         <section className="prompt-saved-presets" aria-label="Kayıtlı promptlar">
           <div className="prompt-history__head"><div><p className="eyebrow">KAYITLAR</p><h2>Hazır promptlar</h2></div><button className="prompt-icon-btn" onClick={() => void loadPresets()} aria-label="Kayıtlı promptları yenile" disabled={presetsLoading}><LoaderCircle size={14} className={presetsLoading ? "prompt-spinner" : ""}/></button></div>
           {presetError && <p className="prompt-error" role="alert">{presetError}</p>}
@@ -703,19 +733,58 @@ export function PromptStudio({ api, initialPrompt = "", initialNegative = "", ed
             <button className="prompt-icon-btn prompt-saved-preset__delete" onClick={() => void deletePreset(preset)} aria-label={`${preset.ad} kaydını sil`}>×</button>
           </article>)}</div>
         </section>
+
         <div className="prompt-history__head"><div><p className="eyebrow">GEÇMİŞ</p><h2>Son promptlar</h2></div><button className="prompt-icon-btn" onClick={() => void loadHistory()} aria-label="Prompt geçmişini yenile" disabled={historyLoading}><LoaderCircle size={14} className={historyLoading ? "prompt-spinner" : ""}/></button></div>
         <div className="prompt-history__list" aria-live="polite">
           {historyLoading && <p className="prompt-history__empty">Geçmiş yükleniyor…</p>}
-          {!historyLoading && historyItems.length === 0 && <p className="prompt-history__empty">{favoritesOnly ? "Favori prompt yok." : "Henüz prompt kaydı yok."}</p>}
-          {visibleHistory.map((entry) => <article className="prompt-history-item" key={entry.id}>
+          {!historyLoading && localFiltered.length === 0 && serverFiltered.length === 0 && <p className="prompt-history__empty">{favoritesOnly ? "Favori prompt yok." : "Henüz prompt kaydı yok."}</p>}
+          {localFiltered.map(record => <article className="prompt-history-item" key={record.id}>
+            <button type="button" className="prompt-history-item__open" onClick={() => { setSelectedId(record.id); setHistoryOpen(false); }}>{record.keywords.length ? record.keywords.join(" · ") : record.tr || record.en}</button>
+            <p className="prompt-history-item__sub">{record.userPrompt}</p>
+          </article>)}
+          {visibleServer.map(entry => <article className="prompt-history-item" key={entry.id}>
             <div className="prompt-history-item__meta"><span>{entry.tarih?.replace("T", " ") ?? entry.mod ?? "Prompt"}</span><div><button className="prompt-icon-btn" onClick={() => void toggleFavorite(entry)} aria-label={entry.yildiz ? "Favoriden çıkar" : "Favoriye ekle"}>{entry.yildiz ? "★" : "☆"}</button><button className="prompt-icon-btn" onClick={() => void deleteHistory(entry)} aria-label="Geçmiş kaydını sil">×</button></div></div>
-            <button className="prompt-history-item__open" onClick={() => { setResult(entry); setNegative(String(entry.negative ?? "")); }}>{entry.positive || entry.caption_tr || entry.metin || "Prompt"}</button>
-            <details className="prompt-details"><summary>İstek ve üretim bilgileri</summary><dl>{([ ["İstek", entry.metin], ["Mod", entry.mod], ["Dil", entry.dil], ["Sistem yönergesi", entry.model_prompt_profile], ["BBox", entry.bbox_mode ? "Açık" : ""], ["Yaratıcılık", entry.yaraticilik], ["Uzunluk", entry.uzunluk], ["Referans görsel", entry.gorsel_sayisi], ["Süre", entry.sure_ms ? `${(Number(entry.sure_ms) / 1000).toFixed(1)} sn` : ""], ["Token", entry.token], ["Token/sn", entry.tok_s], ["Prompt token", entry.prompt_token], ["Bağlam", entry.ctx], ["Model yükleme", entry.yukleme_ms ? `${(Number(entry.yukleme_ms) / 1000).toFixed(1)} sn` : ""], ["Deneme", entry.deneme] ] as Array<[string, unknown]>).filter(([, value]) => value !== undefined && value !== null && value !== "").map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{String(value)}</dd></div>)}</dl>{entry.positive && <><h3>Prompt (EN)</h3><p>{entry.positive}</p></>}{entry.positive_tr && <><h3>Prompt (TR)</h3><p>{entry.positive_tr}</p></>}{entry.negative && <><h3>Negatif prompt</h3><p>{entry.negative}</p></>}{entry.caption_tr && <p>{entry.caption_tr}</p>}{!!entry.tags?.length && <p>{entry.tags.join(" · ")}</p>}</details>
-            <button className="prompt-history-item__apply" onClick={() => applyResult(entry)}>{editMode ? "Düzenleme alanına uygula" : "Üretime aktar"}</button>
+            <button type="button" className="prompt-history-item__open" onClick={() => selectServerEntry(entry)}>{entry.tags?.length ? entry.tags.join(" · ") : entry.caption_tr || entry.positive || entry.metin || "Prompt"}</button>
+            <button className="prompt-history-item__apply" onClick={() => { selectServerEntry(entry); }}>Aç</button>
           </article>)}
         </div>
         {historyPageCount > 1 && <nav className="prompt-history__pages" aria-label="Prompt geçmişi sayfaları"><button className="prompt-secondary" type="button" aria-label="Önceki prompt geçmişi sayfası" disabled={historyPage <= 1} onClick={() => setHistoryPage((page) => Math.max(1, page - 1))}>‹</button><span>{Math.min(historyPage, historyPageCount)} / {historyPageCount}</span><button className="prompt-secondary" type="button" aria-label="Sonraki prompt geçmişi sayfası" disabled={historyPage >= historyPageCount} onClick={() => setHistoryPage((page) => Math.min(historyPageCount, page + 1))}>›</button></nav>}
       </aside>
     </div>
+
+    <BottomSheet open={settingsOpen} onClose={() => setSettingsOpen(false)} title="Üretim ayarları" ariaLabel="Prompt üretim ayarları">
+      <div className="studio-settings">
+        <label className="studio-toggle"><input type="checkbox" checked={planned} onChange={event => setPlanned(event.target.checked)}/><span><b>Planlı üretim</b><small>Üretimden önce genel hatları planlar, sonra uygular.</small></span></label>
+        <label className="studio-toggle"><input type="checkbox" checked={fidelity} onChange={event => setFidelity(event.target.checked)}/><span><b>Çok aşamalı sadıklık denetimi</b><small>Bağımsız denetçi temel öğelerin eksiksiz olduğunu kontrol eder; eksikse düzeltme ister, iki kez başarısızsa bağlamı sıfırlayıp baştan dener.</small></span></label>
+        <label className="studio-field">Görsel oranı<select value={aspectMode} onChange={event => setAspectMode(event.target.value as typeof aspectMode)}><option value="auto">Otomatik · model seçer</option><option value="preset">Hazır oranlar</option><option value="custom">Özel oran</option></select></label>
+        {aspectMode === "preset" && <label className="studio-field">Oran<select value={aspectPreset} onChange={event => setAspectPreset(event.target.value)}>{ASPECT_PRESETS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>}
+        {aspectMode === "custom" && <div className="studio-settings__grid">
+          <label className="studio-field">Genişlik<input type="number" min="1" max="8192" value={aspectCustomW} onChange={event => setAspectCustomW(Number(event.target.value))}/></label>
+          <label className="studio-field">Yükseklik<input type="number" min="1" max="8192" value={aspectCustomH} onChange={event => setAspectCustomH(Number(event.target.value))}/></label>
+          <p className="studio-settings__note">Hesaplanan oran: {simplifiedRatioText(aspectCustomW, aspectCustomH) || "—"}</p>
+        </div>}
+        <label className="studio-field">Sistem promptu (profil)<select value={profile} onChange={event => setProfile(event.target.value as PromptProfile)}>{PROFILE_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+        <p className="prompt-helper">Otomatik seçim: {PROFILE_OPTIONS.find(([value]) => value === resolvePromptProfile(profile, presetDefaults))?.[1]}</p>
+        <label className="studio-field">Yaratıcılık · {creativity.toFixed(1)}<input type="range" min="0.2" max="1.2" step="0.1" value={creativity} onChange={event => setCreativity(Number(event.target.value))}/></label>
+      </div>
+    </BottomSheet>
+
+    <BottomSheet open={libraryOpen} onClose={() => setLibraryOpen(false)} title="Kütüphaneden referans seç" ariaLabel="Kütüphaneden referans görseli seç">
+      {libraryLoading ? <p className="studio-sheet-empty">Görseller yükleniyor…</p> : library.length ? <div className="studio-library-grid">{library.map(image => <button type="button" key={image.ad} onClick={() => void addLibraryImage(image)}><img src={image.thumb || image.url} alt=""/><span>{image.ad}</span></button>)}</div> : <p className="studio-sheet-empty">Kütüphanede görsel yok.</p>}
+    </BottomSheet>
+
+    <BottomSheet open={eventsOpen} onClose={() => setEventsOpen(false)} title="Düzenleme geçmişi" ariaLabel="Prompt düzenleme geçmişi">
+      {selected ? <ol className="studio-timeline">{selected.events.map((event, index) => <li key={index} className={`studio-timeline__item studio-timeline__item--${event.type}`}>
+        <span className="studio-timeline__label">{EVENT_LABELS[event.type]}</span>
+        {event.at > 0 && <time>{new Date(event.at).toLocaleString("tr-TR")}</time>}
+        <p>{event.text}</p>
+      </li>)}</ol> : <p className="studio-sheet-empty">Kayıt seçilmedi.</p>}
+    </BottomSheet>
+
+    <BottomSheet open={imagesOpen} onClose={() => setImagesOpen(false)} title="Bu promptla üretilen görseller" ariaLabel="Promptla üretilen görseller">
+      {imagesLoading ? <p className="studio-sheet-empty">Görseller yükleniyor…</p> : recordImages.length ? <div className="studio-images-grid">{recordImages.map(image => <button type="button" key={image.url} onClick={() => setFullscreenImage(image.url)}><img src={image.thumb || image.url} alt=""/></button>)}</div> : <p className="studio-sheet-empty">Bu promptla üretilmiş görsel bulunamadı.</p>}
+    </BottomSheet>
+
+    {fullscreenImage && <ImageFullscreen src={fullscreenImage} onClose={() => setFullscreenImage("")}/>}
   </section>;
 }

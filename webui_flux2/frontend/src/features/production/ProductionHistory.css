@@ -75,3 +75,13 @@ body.production-history-resizing { cursor: col-resize; user-select: none; }
 .production-history__toolbar { min-height:50px; padding:8px; }
 .production-history__toolbar .production-history__icon { flex:none; }
 @media(max-width:400px) { .production-history__toolbar { gap:3px; padding:6px 4px; } .production-history__toolbar .production-history__icon { width:29px; height:32px; } }
+
+/* Büyük ekran: geçmiş paneli ekranı kapamaz; üretim alanını sağa iterek yanında açılır. */
+@media (min-width:781px) {
+  .workspace-shell .production-main--workspace.has-open-history .workspace-grid--integrated { display:grid; grid-template-columns:var(--production-history-width,360px) minmax(0,1fr); grid-template-rows:minmax(0,1fr); }
+  .workspace-shell .production-main--workspace.has-open-history .production-history { position:relative; inset:auto; width:auto; min-width:0; z-index:auto; box-shadow:none; padding-top:var(--workspace-header-height, 38px); }
+  .workspace-shell .production-main--workspace.has-open-history .workspace-center { grid-column:2; min-height:0; }
+  .workspace-shell .production-main--workspace.has-open-history .production-history__scrim { display:none; }
+  .workspace-shell .production-main--workspace.has-open-history .composer { left:calc(var(--production-history-width,360px) + 8px); }
+  .workspace-shell .production-main--workspace.has-open-history .production-history__resize { display:block; }
+}

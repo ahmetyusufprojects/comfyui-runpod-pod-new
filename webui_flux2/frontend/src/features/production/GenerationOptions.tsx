@@ -27,6 +27,10 @@ export interface GenerationOptionsValue {
   height: number;
   resolutionPreset: string;
   aspectLocked: boolean;
+  aspectMode: "auto" | "preset" | "custom";
+  aspectPreset: string;
+  aspectCustomW: number;
+  aspectCustomH: number;
   scaleToMax: boolean;
   referenceMaxSide: number;
   videoSeconds: number;
@@ -78,6 +82,51 @@ const RESOLUTIONS = [
   ["custom", "Özel ölçü", 0, 0],
 ] as const;
 
+export const ASPECT_PRESETS: Array<[string, string, number, number]> = [
+  ["1:1", "Kare · 1:1", 1, 1],
+  ["16:9", "Sinema · 16:9", 16, 9],
+  ["9:16", "Dikey video · 9:16", 9, 16],
+  ["4:3", "Klasik · 4:3", 4, 3],
+  ["3:4", "Portre · 3:4", 3, 4],
+  ["3:2", "Fotoğraf · 3:2", 3, 2],
+  ["2:3", "Dikey fotoğraf · 2:3", 2, 3],
+  ["21:9", "Ultra geniş · 21:9", 21, 9],
+];
+
+export function parseAspectRatio(text: string): { w: number; h: number } | null {
+  const match = /^\s*(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)\s*$/.exec(text);
+  if (!match) return null;
+  const w = Number(match[1]), h = Number(match[2]);
+  return w > 0 && h > 0 ? { w, h } : null;
+}
+
+export function roundedDimsForRatio(ratioW: number, ratioH: number, baseW: number, baseH: number): { width: number; height: number } {
+  const area = Math.max(256 * 256, (baseW || 1024) * (baseH || 1024));
+  const scale = Math.sqrt(area / Math.max(1, ratioW * ratioH));
+  const round16 = (v: number) => Math.max(256, Math.round(v / 16) * 16);
+  return { width: round16(ratioW * scale), height: round16(ratioH * scale) };
+}
+
+export function simplifiedRatioText(w: number, h: number): string {
+  if (!(w > 0) || !(h > 0)) return "";
+  let a = Math.round(w * 100), b = Math.round(h * 100);
+  const gcd = (x: number, y: number): number => (y ? gcd(y, x % y) : x);
+  const divisor = gcd(a, b) || 1;
+  a /= divisor; b /= divisor;
+  return `${a}:${b}`;
+}
+
+export function effectiveAspectRatio(value: Pick<GenerationOptionsValue, "aspectMode" | "aspectPreset" | "aspectCustomW" | "aspectCustomH">): number | null {
+  if (value.aspectMode === "preset") {
+    const parsed = parseAspectRatio(value.aspectPreset);
+    return parsed ? parsed.w / parsed.h : null;
+  }
+  if (value.aspectMode === "custom") {
+    return value.aspectCustomW > 0 && value.aspectCustomH > 0 ? value.aspectCustomW / value.aspectCustomH : null;
+  }
+  return null;
+}
+
 function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
   return <label className="generation-options__field"><span>{label}</span>{children}{hint && <small>{hint}</small>}</label>;
 }
@@ -92,6 +141,19 @@ export function GenerationOptions({ value, onChange, imageModels, videoModels, l
     const found = RESOLUTIONS.find(item => item[0] === name);
     if (!found) return;
     onChange({ resolutionPreset: name, ...(found[2] ? { width: found[2], height: found[3] } : {}) });
+  };
+  const applyAspectDims = (ratioW: number, ratioH: number) => {
+    const dims = roundedDimsForRatio(ratioW, ratioH, value.width, value.height);
+    onChange({ width: dims.width, height: dims.height, resolutionPreset: "custom" });
+  };
+  const applyAspectPreset = (name: string) => {
+    const found = ASPECT_PRESETS.find(item => item[0] === name);
+    onChange({ aspectMode: "preset", aspectPreset: name });
+    if (found) applyAspectDims(found[2], found[3]);
+  };
+  const applyAspectCustom = (nextW: number, nextH: number) => {
+    onChange({ aspectMode: "custom", aspectCustomW: nextW, aspectCustomH: nextH });
+    if (nextW > 0 && nextH > 0) applyAspectDims(nextW, nextH);
   };
   const imageFamily = imageModels.find(model => model.id === value.imageModelId)?.family ?? "";
   const hasBbox = imageFamily.toLowerCase().includes("flux3") || imageFamily.toLowerCase().includes("flux-3");
@@ -126,6 +188,15 @@ export function GenerationOptions({ value, onChange, imageModels, videoModels, l
               <Field label="En uzun kenar (maksimum)"><input type="number" min="256" max="4096" step="16" value={value.referenceMaxSide} onChange={event => patch("referenceMaxSide", Number(event.target.value))}/></Field>
               <Toggle label="Maksimum boyuta ölçekle" checked={value.scaleToMax} onChange={next => patch("scaleToMax", next)}/>
             </> : <>
+              <Field label="Görsel oranı" hint={value.aspectMode === "auto" ? "Oranı model/prompt hattı seçer; ölçü hazır ayarı geçerlidir." : "Seçilen oran boyuta işlenir ve üretime gönderilir."}><select value={value.aspectMode} onChange={event => { const mode = event.target.value as GenerationOptionsValue["aspectMode"]; onChange({ aspectMode: mode }); if (mode === "preset") applyAspectPreset(value.aspectPreset); if (mode === "custom") applyAspectCustom(value.aspectCustomW, value.aspectCustomH); }}><option value="auto">Otomatik · modele bırak</option><option value="preset">Hazır oranlar</option><option value="custom">Özel oran</option></select></Field>
+              {value.aspectMode === "preset" && <Field label="Oran"><select value={value.aspectPreset} onChange={event => applyAspectPreset(event.target.value)}>{ASPECT_PRESETS.map(item => <option key={item[0]} value={item[0]}>{item[1]}</option>)}</select></Field>}
+              {value.aspectMode === "custom" && <>
+                <div className="generation-options__grid">
+                  <Field label="Özel genişlik"><input type="number" min="1" max="8192" step="1" value={value.aspectCustomW} onChange={event => applyAspectCustom(Number(event.target.value), value.aspectCustomH)}/></Field>
+                  <Field label="Özel yükseklik"><input type="number" min="1" max="8192" step="1" value={value.aspectCustomH} onChange={event => applyAspectCustom(value.aspectCustomW, Number(event.target.value))}/></Field>
+                </div>
+                <p className="generation-options__note">Hesaplanan oran: {simplifiedRatioText(value.aspectCustomW, value.aspectCustomH) || "—"} → {value.width} × {value.height}</p>
+              </>}
               <Field label="Ölçü hazır ayarı"><select value={value.resolutionPreset} onChange={event => preset(event.target.value)}>{RESOLUTIONS.map(item => <option key={item[0]} value={item[0]}>{item[1]}</option>)}</select></Field>
               <div className="generation-options__grid">
                 <Field label="Genişlik"><input type="number" min="256" max="4096" step="16" value={value.width} onChange={event => { patch("width", Number(event.target.value)); patch("resolutionPreset", "custom"); }}/></Field>

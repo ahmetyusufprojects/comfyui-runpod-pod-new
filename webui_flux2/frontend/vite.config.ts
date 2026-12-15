@@ -22,7 +22,7 @@ export default defineConfig(() => {
   proxy["/api/setup-state"] = { target: setupTarget, changeOrigin: true };
   return {
     plugins: [react(), tailwindcss()],
-    server: { proxy },
+    server: { proxy, allowedHosts: [".ts.net"] },
 
   };
 });

@@ -1,6 +1,7 @@
+import { notify } from "../../ui/notify";
 import { WorkspaceHeader } from "../../ui/WorkspaceShell";
 import { useCallback, useEffect, useState } from "react";
-import { Ban, CircleAlert, LoaderCircle, RefreshCw, Trash2, Workflow } from "lucide-react";
+import { Ban, LoaderCircle, RefreshCw, Trash2, Workflow } from "lucide-react";
 import type { JsonRecord } from "../../lib/api/client";
 import "./SystemWorkspace.css";
 
@@ -17,6 +18,7 @@ export function QueueWorkspace({ api }: { api: Api }) {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  useEffect(() => { if (error) notify(error); }, [error]);
   const [busy, setBusy] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
 
@@ -54,7 +56,7 @@ export function QueueWorkspace({ api }: { api: Api }) {
   const waiting = active.filter((job) => job.durum === "kuyrukta");
   return <section className="feature-page queue-workspace" aria-label="İş kuyruğu">
     <WorkspaceHeader section="queue"><h1 className="workspace-header-label">İş kuyruğu</h1><button type="button" onClick={() => void refresh()} disabled={loading} aria-label="Yenile" title="Yenile"><RefreshCw size={15}/></button><button type="button" onClick={() => void clearWaiting()} disabled={!waiting.length || busy === "clear"}><Trash2 size={15}/> <span>Bekleyenleri temizle</span></button></WorkspaceHeader>
-    {error && <div className="feature-alert" role="alert"><CircleAlert size={16}/>{error}</div>}
+
     <div className="feature-stat-row" aria-label="Kuyruk özeti">
       <div className="feature-stat"><span>Çalışan ve sıradaki</span><b>{active.length}</b></div>
       <div className="feature-stat"><span>Bekleyen</span><b>{waiting.length}</b></div>
