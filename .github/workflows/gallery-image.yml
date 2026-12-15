@@ -208,7 +208,10 @@ jobs:
               raise SystemExit("Gallery did not start correctly without a volume")
           assert state["storage_mode"] == "ephemeral", state
           setup = urllib.request.urlopen("http://127.0.0.1:8192/", timeout=2).read()
-          assert b'id="root"' in setup and b"/assets/" in setup, setup[:500]
+          assert b"Model kurulumu" in setup, setup[:500]  # legacy varsayılan
+          beta_setup = urllib.request.urlopen(
+              "http://127.0.0.1:8192/?ui=beta", timeout=2).read()
+          assert b'id="root"' in beta_setup and b"/assets/" in beta_setup, beta_setup[:500]
           legacy_setup = urllib.request.urlopen(
               "http://127.0.0.1:8192/?ui=legacy", timeout=2).read()
           assert b"Model kurulumu" in legacy_setup
@@ -223,7 +226,7 @@ jobs:
           import re
           for port in (8189, 8192):
               preview = urllib.request.urlopen(
-                  f"http://127.0.0.1:{port}/", timeout=3).read()
+                  f"http://127.0.0.1:{port}/?ui=beta", timeout=3).read()
               match = re.search(rb'src="(/assets/[^\"]+\.js)"', preview)
               assert match and b"ComfyUI WebUI" in preview, preview[:500]
               bundle = urllib.request.urlopen(
@@ -252,7 +255,7 @@ jobs:
           installed = json.load(urllib.request.urlopen(
               "http://127.0.0.1:8189/api/kurulum-durumu", timeout=2))
           assert installed["kurulu"] is True and installed["storage_mode"] == "ephemeral", installed
-          assert b'id="root"' in urllib.request.urlopen("http://127.0.0.1:8189/").read()
+          assert b'id="root"' in urllib.request.urlopen("http://127.0.0.1:8189/?ui=beta").read()
           print("gallery starts with no volume; setup, first admin, login, and installer work")
           PY
       - name: Verify model download and cancellation workers
