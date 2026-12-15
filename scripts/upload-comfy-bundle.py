@@ -151,6 +151,12 @@ def main(argv=None):
         return 2
 
     api = HfApi(token=token)
+    try:
+        api.create_repo(repo_id=args.repo, repo_type="dataset", exist_ok=True)
+    except Exception as exc:
+        print(f"hata: dataset reposu oluşturulamadı ({type(exc).__name__}: {exc}); "
+              "token'ın bu hesapta repo oluşturma/yazma yetkisi olmalı.", file=sys.stderr)
+        return 2
     existing = {}
     try:
         downloaded = api.hf_hub_download(
