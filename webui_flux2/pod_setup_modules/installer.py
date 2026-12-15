@@ -809,3 +809,20 @@ def _process_io_bytes(pid):
         return values['rchar'] + values['wchar']
     except (OSError, KeyError, ValueError):
         return None
+
+
+def _process_write_bytes(pid):
+    """Bytes written by the process (wchar only).
+
+    For segmented (aria2) downloads the output file's length jumps to
+    ~94% as soon as the last segment writes, so st_size is useless as a
+    progress signal; wchar tracks the bytes actually written.
+    """
+    try:
+        for line in _ctx.Path('/proc/%d/io' % pid).read_text().splitlines():
+            key, value = line.split(':', 1)
+            if key == 'wchar':
+                return int(value.strip())
+    except (OSError, KeyError, ValueError):
+        return None
+    return None

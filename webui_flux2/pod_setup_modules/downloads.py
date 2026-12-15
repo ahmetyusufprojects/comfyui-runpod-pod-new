@@ -90,6 +90,7 @@ except HfHubHTTPError as e:
         modes.insert(0, "aria2")
     attempts = {}
     backoff_schedule = (5, 15, 30)
+    aria_downloaded_base = 0  # bytes already fetched by earlier aria2 attempts (resume)
 
     def _wait_before_retry(mode):
         wait = backoff_schedule[min(attempts[mode] - 1, len(backoff_schedule) - 1)]
@@ -117,6 +118,7 @@ except HfHubHTTPError as e:
         previous_progress_path = partial
         process = None
         stalled = False
+        aria_written = aria_downloaded_base
         xet_progress = incoming / ".xet-progress"
         xet_progress.unlink(missing_ok=True)
         env = _ctx.os.environ.copy()
@@ -135,6 +137,11 @@ except HfHubHTTPError as e:
                                 "--file-allocation=none", "--auto-file-renaming=false",
                                 "--allow-overwrite=false",
                                 "-d", str(source.parent), "-o", source.name]
+                    if file.get("sha256"):
+                        # Verify while downloading instead of re-reading the
+                        # whole file afterwards; success lets us skip the
+                        # post-download SHA-256 pass below.
+                        aria_cmd.append("--checksum=sha-256=" + file["sha256"])
                     token = env.get("HF_TOKEN") or env.get("HUGGING_FACE_HUB_TOKEN")
                     if token:
                         aria_cmd.append("--header=Authorization: Bearer " + token)
@@ -155,6 +162,8 @@ except HfHubHTTPError as e:
                     process.stdin.write(payload)
                     process.stdin.close()
                 activity_io = _ctx._process_io_bytes(process.pid)
+                write_baseline = (_ctx._process_write_bytes(process.pid)
+                                  if mode == "aria2" else None)
                 while process.poll() is None:
                     if cancel.is_set():
                         _ctx._stop_process(process)
@@ -173,6 +182,16 @@ except HfHubHTTPError as e:
                         except (OSError, ValueError):
                             # An Xet sparse file's length can jump ahead of actual progress.
                             current_size = 0
+                    if mode == "aria2" and write_baseline is not None:
+                        # Segmented writes make st_size jump to ~94% almost
+                        # immediately; wchar counts bytes actually written.
+                        current_write = _ctx._process_write_bytes(process.pid)
+                        if current_write is not None:
+                            aria_written = aria_downloaded_base + max(
+                                0, current_write - write_baseline)
+                            total_size = file.get("size")
+                            current_size = (min(aria_written, total_size)
+                                            if total_size else aria_written)
                     current_io = _ctx._process_io_bytes(process.pid)
                     if (current_size > previous_size or
                             (current_io is not None and activity_io is not None
@@ -182,7 +201,8 @@ except HfHubHTTPError as e:
                     elif activity_io is None and current_io is not None:
                         activity_io = current_io
                     stable_partial = (mode == "xet" and xet_progress.exists()) or bool(
-                        mode == "http" and partial and previous_progress_path == progress_file)
+                        mode == "http" and partial and previous_progress_path == progress_file) or bool(
+                        mode == "aria2" and write_baseline is not None)
                     rate = (max(0, current_size - previous_size)
                             / max(now - previous_time, .001) / (1024 * 1024)
                             if stable_partial else None)
@@ -201,6 +221,8 @@ except HfHubHTTPError as e:
                     if _ctx._active_process is process:
                         _ctx._active_process = None
         xet_progress.unlink(missing_ok=True)
+        if mode == "aria2":
+            aria_downloaded_base = aria_written
         if cancel.is_set():
             raise _ctx.DownloadCancelled("Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir.")
         if process.returncode == 42:
@@ -209,7 +231,16 @@ except HfHubHTTPError as e:
             _ctx._progress(group, "Dosya doğrulanıyor", name=file["name"],
                       downloaded=source.stat().st_size if source.is_file() else 0,
                       total=file.get("size"))
-            if _ctx._valid_model(source, file):
+            # Xet verifies chunk hashes natively and aria2 verified the
+            # catalog SHA-256 via --checksum during download; for those
+            # modes an exact size match is enough, skipping a full-file
+            # SHA-256 re-read that can take minutes on slow disks.
+            expected_size = file.get("size")
+            size_ok = expected_size is None or (
+                source.is_file() and source.stat().st_size == expected_size)
+            trusted = size_ok and (mode == "xet"
+                                   or (mode == "aria2" and file.get("sha256")))
+            if trusted or _ctx._valid_model(source, file):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 source.replace(target)
                 _ctx._write_verification(target, file)
@@ -409,7 +440,12 @@ def _valid_model(path, file):
     if expected is None:
         return True
     with path.open("rb") as stream:
-        return _ctx.hashlib.file_digest(stream, "sha256").hexdigest() == expected
+        try:
+            digest = _ctx.hashlib.file_digest(stream, "sha256", _bufsize=8 * 1024 * 1024)
+        except TypeError:
+            stream.seek(0)
+            digest = _ctx.hashlib.file_digest(stream, "sha256")
+        return digest.hexdigest() == expected
 
 
 def _verification_file(path):
