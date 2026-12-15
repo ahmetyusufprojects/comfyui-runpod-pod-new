@@ -104,7 +104,7 @@ def _execute_system_backup_import(handler, runtime, temp, parola, *, token=None,
 def handle_setup_get(self, parsed, runtime):
     if parsed.path in ('/', '/index.html'):
         query = runtime.urllib.parse.parse_qs(parsed.query or '')
-        if query.get('ui') != ['legacy']:
+        if query.get('ui') in (['beta'], ['next']):
             self._serve_react_preview(parsed)
             return
         with open(runtime.os.path.join(runtime.BASE_DIR, 'setup.html'), 'rb') as stream:

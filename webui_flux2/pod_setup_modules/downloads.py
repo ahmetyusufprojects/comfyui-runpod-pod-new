@@ -25,6 +25,7 @@ def _model(file, cancel, group):
         return
     xet_dir = directory / ".incoming"
     http_dir = directory / ".incoming-http"
+    aria_dir = directory / ".incoming-aria2"
     helper = """import json, os, sys
 from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import HfHubHTTPError
@@ -69,17 +70,43 @@ except HfHubHTTPError as e:
     root_log = _ctx.ROOT / "setup.log"
     _ctx.ROOT.mkdir(parents=True, exist_ok=True)
     try:
-        stall_limit = max(5, min(1800, int(_ctx.os.environ.get("POD_HF_STALL_SECONDS", "120"))))
+        stall_limit = max(5, min(1800, int(_ctx.os.environ.get("POD_HF_STALL_SECONDS", "300"))))
     except ValueError:
-        stall_limit = 120
+        stall_limit = 300
     http_requested = _ctx.os.environ.get("HF_HUB_DISABLE_XET", "").lower() in ("1", "true", "yes", "on")
     http_resume = (_ctx._hf_incomplete_file(http_dir, file["path"])
                    or (http_dir / file["path"]).is_file())
     modes = ["http"] if http_requested or http_resume else ["xet", "http"]
-    for mode in modes:
+    # aria2c (segmented, self-resuming) is tried first for large files when
+    # the binary is present; its partial lives in its own directory so a
+    # fallback to hf_hub_download can never mistake a preallocated partial
+    # for a finished file. POD_DISABLE_ARIA2=1 opts out.
+    aria_available = (
+        not http_resume
+        and _ctx.os.environ.get("POD_DISABLE_ARIA2", "").lower() not in ("1", "true", "yes", "on")
+        and int(file.get("size") or 0) >= 512 * 1024 * 1024
+        and _ctx.shutil.which("aria2c"))
+    if aria_available:
+        modes.insert(0, "aria2")
+    attempts = {}
+    backoff_schedule = (5, 15, 30)
+
+    def _wait_before_retry(mode):
+        wait = backoff_schedule[min(attempts[mode] - 1, len(backoff_schedule) - 1)]
+        with root_log.open("a", encoding="utf-8") as log:
+            log.write(f"[pod-setup] {mode} indirmesi durdu; {wait} sn sonra kaldığı yerden yeniden denenecek.\n")
+        for _ in range(wait):
+            if cancel.is_set():
+                raise _ctx.DownloadCancelled("Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir.")
+            _ctx.time.sleep(1)
+
+    queue = list(modes)
+    while queue:
+        mode = queue.pop(0)
+        attempts[mode] = attempts.get(mode, 0) + 1
         if cancel.is_set():
             raise _ctx.DownloadCancelled("Model indirmesi iptal edildi; kaldığı yer korunup devam ettirilebilir.")
-        incoming = http_dir if mode == "http" else xet_dir
+        incoming = {"http": http_dir, "aria2": aria_dir}.get(mode, xet_dir)
         source = incoming / file["path"]
         source.parent.mkdir(parents=True, exist_ok=True)
         previous_time = _ctx.time.monotonic()
@@ -97,16 +124,36 @@ except HfHubHTTPError as e:
             env["HF_HUB_DISABLE_XET"] = "1"
         try:
             with root_log.open("ab") as log:
-                process = _ctx.subprocess.Popen([_ctx.sys.executable, "-c", helper], stdin=_ctx.subprocess.PIPE,
-                                           stdout=log, stderr=_ctx.subprocess.STDOUT, cwd=_ctx.ROOT,
-                                           env=env, start_new_session=True)
+                if mode == "aria2":
+                    revision = file.get("revision") or "main"
+                    quoted_path = _ctx.urllib.parse.quote(file["path"])
+                    quoted_rev = _ctx.urllib.parse.quote(str(revision), safe="")
+                    url = f"https://huggingface.co/{file['repo']}/resolve/{quoted_rev}/{quoted_path}"
+                    aria_cmd = ["aria2c", "-x16", "-s16", "-k8M",
+                                "--continue=true", "--max-tries=6", "--retry-wait=5",
+                                "--timeout=30", "--connect-timeout=15",
+                                "--file-allocation=none", "--auto-file-renaming=false",
+                                "--allow-overwrite=false",
+                                "-d", str(source.parent), "-o", source.name]
+                    token = env.get("HF_TOKEN") or env.get("HUGGING_FACE_HUB_TOKEN")
+                    if token:
+                        aria_cmd.append("--header=Authorization: Bearer " + token)
+                    aria_cmd.append(url)
+                    process = _ctx.subprocess.Popen(aria_cmd, stdin=_ctx.subprocess.DEVNULL,
+                                               stdout=log, stderr=_ctx.subprocess.STDOUT, cwd=_ctx.ROOT,
+                                               env=env, start_new_session=True)
+                else:
+                    process = _ctx.subprocess.Popen([_ctx.sys.executable, "-c", helper], stdin=_ctx.subprocess.PIPE,
+                                               stdout=log, stderr=_ctx.subprocess.STDOUT, cwd=_ctx.ROOT,
+                                               env=env, start_new_session=True)
                 with _ctx._lock:
                     _ctx._active_process = process
-                payload = _ctx.json.dumps({"repo": file["repo"], "revision": file.get("revision"),
-                                      "path": file["path"], "local_dir": str(incoming),
-                                      "progress": str(xet_progress)}).encode("utf-8")
-                process.stdin.write(payload)
-                process.stdin.close()
+                if mode != "aria2":
+                    payload = _ctx.json.dumps({"repo": file["repo"], "revision": file.get("revision"),
+                                          "path": file["path"], "local_dir": str(incoming),
+                                          "progress": str(xet_progress)}).encode("utf-8")
+                    process.stdin.write(payload)
+                    process.stdin.close()
                 activity_io = _ctx._process_io_bytes(process.pid)
                 while process.poll() is None:
                     if cancel.is_set():
@@ -127,7 +174,7 @@ except HfHubHTTPError as e:
                             # An Xet sparse file's length can jump ahead of actual progress.
                             current_size = 0
                     current_io = _ctx._process_io_bytes(process.pid)
-                    if (current_size != previous_size or
+                    if (current_size > previous_size or
                             (current_io is not None and activity_io is not None
                              and current_io - activity_io >= 65536)):
                         last_activity = now
@@ -168,6 +215,8 @@ except HfHubHTTPError as e:
                 _ctx._write_verification(target, file)
                 return
             source.unlink(missing_ok=True)
+            if mode == "aria2":
+                _ctx.Path(str(source) + ".aria2").unlink(missing_ok=True)
         if mode == "xet":
             with root_log.open("a", encoding="utf-8") as log:
                 log.write("[pod-setup] Xet indirmesi ilerlemedi veya başarısız oldu; HTTP ile yeniden deneniyor.\n")
@@ -176,7 +225,21 @@ except HfHubHTTPError as e:
             if partial:
                 partial.unlink(missing_ok=True)
             continue
+        # http/aria2 partials are resumable: retry the same mode with
+        # backoff instead of failing (or restarting from zero), then
+        # fall through to the next mode in the queue.
+        max_attempts = 3 if mode == "http" else 2
+        if attempts[mode] < max_attempts:
+            _wait_before_retry(mode)
+            queue.insert(0, mode)
+            continue
+        if mode == "aria2":
+            with root_log.open("a", encoding="utf-8") as log:
+                log.write("[pod-setup] aria2 indirmesi başarısız; HTTP ile yeniden deneniyor. "
+                          "(aria2 partial'ı resume için korunuyor)\n")
+            continue
         raise RuntimeError("Hugging Face indirmesi durdu veya doğrulanamadı; logları kontrol edin.")
+    raise RuntimeError("Hugging Face indirmesi durdu veya doğrulanamadı; logları kontrol edin.")
 
 
 def _civitai_model(target, file, cancel, group):
@@ -271,23 +334,30 @@ except Exception:
 def _url_model(target, file, cancel, group):
     """Direct HTTPS downloads use a cancellable worker and resume partial files."""
     temp = target.with_suffix(".part")
-    helper = """import json, os, sys, urllib.error, urllib.request
-c=json.loads(sys.stdin.read()); offset=os.path.getsize(c['part']) if os.path.exists(c['part']) else 0
-headers={'User-Agent':'Mozilla/5.0','Accept-Encoding':'identity'}
-if offset: headers['Range']='bytes=%d-' % offset
-request=urllib.request.Request(c['url'],headers=headers)
-try:
-    with urllib.request.urlopen(request,timeout=30) as response:
-        append=bool(offset and response.status==206)
-        with open(c['part'],'ab' if append else 'wb') as output:
-            while True:
-                chunk=response.read(1024*1024)
-                if not chunk: break
-                output.write(chunk)
-except urllib.error.HTTPError as error:
-    print('HTTP %d' % error.code,flush=True); sys.exit(1)
-except Exception:
-    print('download failed',flush=True); sys.exit(1)
+    helper = """import json, os, sys, time, urllib.error, urllib.request
+c=json.loads(sys.stdin.read())
+for attempt in range(4):
+    offset=os.path.getsize(c['part']) if os.path.exists(c['part']) else 0
+    headers={'User-Agent':'Mozilla/5.0','Accept-Encoding':'identity'}
+    if offset: headers['Range']='bytes=%d-' % offset
+    request=urllib.request.Request(c['url'],headers=headers)
+    try:
+        with urllib.request.urlopen(request,timeout=60) as response:
+            append=bool(offset and response.status==206)
+            with open(c['part'],'ab' if append else 'wb') as output:
+                while True:
+                    chunk=response.read(1024*1024)
+                    if not chunk: break
+                    output.write(chunk)
+        break
+    except urllib.error.HTTPError as error:
+        print('HTTP %d' % error.code,flush=True)
+        if error.code in (401,403) or attempt==3: sys.exit(1)
+        time.sleep(5*(attempt+1))
+    except Exception:
+        print('download failed',flush=True)
+        if attempt==3: sys.exit(1)
+        time.sleep(5*(attempt+1))
 """
     previous_time = _ctx.time.monotonic()
     previous_size = temp.stat().st_size if temp.exists() else 0

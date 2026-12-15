@@ -110,16 +110,22 @@ def test_setup_reports_not_ready_without_calling_storage(tmp_path):
     assert response.json() == {"hata": "Sistem hazırlanıyor."}
 
 
-def test_setup_uses_react_by_default_and_keeps_legacy_opt_in(tmp_path):
+def test_setup_uses_legacy_by_default_and_beta_opt_in(tmp_path):
     setup_html = tmp_path / "setup.html"
     setup_html.write_text("legacy setup", encoding="utf-8")
     _, client = client_for(tmp_path)
 
-    assert client.get("/").status_code == 404  # fake preview serves no bundle
-    assert FakeHandler.runtime._react_requests == ["/"]
+    default = client.get("/")
+    assert default.status_code == 200
+    assert default.text == "legacy setup"
+    assert FakeHandler.runtime._react_requests == []
     legacy = client.get("/?ui=legacy")
     assert legacy.status_code == 200
     assert legacy.text == "legacy setup"
+    # React (beta) arayüzü yalnızca açık opt-in ile açılır; ?ui=next geriye uyumluluk alias'ıdır.
+    assert client.get("/?ui=beta").status_code == 404  # fake preview serves no bundle
+    assert client.get("/?ui=next").status_code == 404
+    assert FakeHandler.runtime._react_requests == ["/", "/"]  # beta ve next ikisi de React'e gitti
 
 
 def test_setup_settings_get_returns_existing_shape(tmp_path):

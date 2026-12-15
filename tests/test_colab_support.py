@@ -334,10 +334,11 @@ def test_install_comfy_preserves_preexisting_models_symlink(monkeypatch, tmp_pat
     monkeypatch.setitem(sys.modules, "pod_setup", ctx)
     sys.modules.pop("pod_setup_modules.installer", None)
     installer = importlib.import_module("pod_setup_modules.installer")
+    installer._torch_smoke = lambda _python_path: True  # sentetik ortamda gerçek torch yok
 
     installer._install_comfy(threading.Event())
 
-    assert (comfy / ".pod-ready").read_text(encoding="utf-8") == "HEAD"
+    assert (comfy / ".pod-ready").read_text(encoding="utf-8").startswith("HEAD|")
     assert (comfy / "models").is_symlink()
     assert (comfy / "models").resolve() == drive_models.resolve()
     assert marker_file.read_bytes() == b"keep-me"

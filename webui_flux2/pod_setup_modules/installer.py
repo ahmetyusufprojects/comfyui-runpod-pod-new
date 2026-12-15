@@ -9,10 +9,49 @@ class DownloadCancelled(RuntimeError):
     pass
 
 
-def _torch_cuda_wheel(driver_version):
-    """Pick a PyTorch CUDA 12 wheel for 12.4 hosts, CUDA 13 only on R580+."""
+def _torch_cuda_wheel(driver_version=None):
+    """Pick the PyTorch wheel matching the host driver branch.
+
+    Driver >=580 supports CUDA 13 wheels (cu130); 570-579 maps to the
+    CUDA 12.8 wheels (cu128, the branch those drivers ship with);
+    older branches fall back to cu126, which runs on CUDA 12.4-capable
+    drivers via NVIDIA minor-version compatibility. POD_TORCH_CUDA_WHEEL
+    overrides the choice for manual recovery.
+    """
+    override = getattr(getattr(_ctx, "os", None), "environ", {}).get("POD_TORCH_CUDA_WHEEL", "")
+    if override in ("cu126", "cu128", "cu129", "cu130"):
+        return override
+    if driver_version is None:
+        try:
+            driver_version = _ctx.subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                text=True, timeout=10).splitlines()[0].strip()
+        except Exception:
+            return "cu126"
     branch = int(str(driver_version).split(".")[0])
-    return "cu130" if branch >= 580 else "cu126"
+    if branch >= 580:
+        return "cu130"
+    if branch >= 570:
+        return "cu128"
+    return "cu126"
+
+
+def _torch_smoke(python_path):
+    """True when the venv's torch imports and sees the GPU."""
+    try:
+        result = _ctx.subprocess.run(
+            [str(python_path), "-c",
+             "import torch,sys; print(torch.__version__, torch.version.cuda, torch.cuda.is_available());"
+             "sys.exit(0 if torch.cuda.is_available() else 3)"],
+            stdout=_ctx.subprocess.PIPE, stderr=_ctx.subprocess.STDOUT,
+            text=True, timeout=180)
+        with (_ctx.ROOT / "setup.log").open("a", encoding="utf-8") as log:
+            log.write(f"[comfy] torch smoke ({result.returncode}): {(result.stdout or '').strip()[:300]}\n")
+        return result.returncode == 0
+    except Exception as exc:
+        with (_ctx.ROOT / "setup.log").open("a", encoding="utf-8") as log:
+            log.write(f"[comfy] torch smoke hatası: {exc}\n")
+        return False
 
 
 def _comfy_kitchen_cuda_ext(venv_dir):
@@ -494,7 +533,12 @@ def _command(args, label, *, cwd=None, cancel=None, timeout=1800, progress=None)
 
 def _install_comfy(cancel):
     marker = _ctx.COMFY / ".pod-ready"
-    if marker.exists() and marker.read_text() == _ctx.COMFY_REF:
+    # The marker records the torch wheel that passed the CUDA smoke test.
+    # A wheel mismatch (new GPU/driver moved to another pod, legacy marker
+    # without a wheel) forces a venv rebuild instead of silently reusing
+    # an incompatible torch build.
+    desired_wheel = _torch_cuda_wheel()
+    if marker.exists() and marker.read_text().strip() == f"{_ctx.COMFY_REF}|{desired_wheel}":
         return
     _ctx.COMFY.mkdir(parents=True, exist_ok=True)
     start = _ctx.time.monotonic()
@@ -529,31 +573,50 @@ def _install_comfy(cancel):
     _ctx._command([uv, "venv", "--python", _ctx.sys.executable, str(env)],
              "ComfyUI Python ortamı", cancel=cancel)
     pip = [uv, "pip", "install", "--python", str(env / "bin/python")]
+
+    def _torch_smoke_ok():
+        return _torch_smoke(env / "bin/python")
+
+    def _install_torch(wheel):
+        with (_ctx.ROOT / "setup.log").open("a", encoding="utf-8") as log:
+            log.write(f"[comfy] PyTorch sürümü deneniyor: {wheel}\n")
+        try:
+            _ctx._command(pip + ["--index-url", f"https://download.pytorch.org/whl/{wheel}",
+                            "torch==2.11.0", "torchvision==0.26.0"],
+                     "GPU bağımlılıkları", cancel=cancel)
+        except Exception as exc:
+            with (_ctx.ROOT / "setup.log").open("a", encoding="utf-8") as log:
+                log.write(f"[comfy] {wheel} kurulumu başarısız: {exc}\n")
+            return False
+        return _torch_smoke_ok()
+
     before = _ctx.time.monotonic()
-    try:
-        driver = _ctx.subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
-            text=True, timeout=10).splitlines()[0].strip()
-        # PyTorch 2.11 has no cu124 wheels. cu126 stays in CUDA 12.x and can
-        # run on 12.4-capable drivers via NVIDIA minor-version compatibility;
-        # ComfyUI disables its CUDA comfy-kitchen backend below cu130, and
-        # comfy-kitchen's Sage ext is CUDA 13.0-built too, so it is renamed
-        # away below cu130 (see _disable_incompatible_comfy_kitchen_cuda).
-        cuda_wheel = _torch_cuda_wheel(driver)
-    except (OSError, ValueError, IndexError, _ctx.subprocess.SubprocessError):
-        cuda_wheel = "cu126"
-    with (_ctx.ROOT / "setup.log").open("a", encoding="utf-8") as log:
-        log.write(f"[comfy] PyTorch sürümü: {cuda_wheel}\n")
-    _ctx._command(pip + ["--index-url", f"https://download.pytorch.org/whl/{cuda_wheel}",
-                    "torch==2.11.0", "torchvision==0.26.0"],
-             "GPU bağımlılıkları", cancel=cancel)
+    # PyTorch 2.11 has no cu124 wheels. cu126 stays in CUDA 12.x and can
+    # run on 12.4-capable drivers via NVIDIA minor-version compatibility;
+    # ComfyUI disables its CUDA comfy-kitchen backend below cu130, and
+    # comfy-kitchen's Sage ext is CUDA 13.0-built too, so it is renamed
+    # away below cu130 (see _disable_incompatible_comfy_kitchen_cuda).
+    # If the driver-matched wheel fails its smoke test, fall back to
+    # cu126 (broadest driver compatibility) once instead of shipping a
+    # silently broken venv.
+    cuda_wheel = None
+    for candidate in dict.fromkeys([desired_wheel, "cu126"]):
+        if _install_torch(candidate):
+            cuda_wheel = candidate
+            break
+    if cuda_wheel is None:
+        raise RuntimeError("PyTorch hiçbir CUDA tekerleğiyle GPU'da çalışmadı; setup.log'a bakın.")
     stage_done("CUDA PyTorch", before)
     before = _ctx.time.monotonic()
     _ctx._command(pip + ["-r", str(_ctx.COMFY / "requirements.txt"), "transformers>=4.50.3,<5",
                     "huggingface-hub<1"], "ComfyUI bağımlılıkları", cancel=cancel)
     stage_done("ComfyUI Python paketleri", before)
+    # ComfyUI/custom requirements must not silently replace the verified
+    # wheel (e.g. a default-PyPI torch rebuild); re-verify, reinstall if moved.
+    if not _torch_smoke_ok() and not _install_torch(cuda_wheel):
+        raise RuntimeError("Bağımlılık kurulumu sonrası torch CUDA doğrulaması başarısız oldu.")
     _disable_incompatible_comfy_kitchen_cuda(cuda_wheel)
-    marker.write_text(_ctx.COMFY_REF)
+    marker.write_text(f"{_ctx.COMFY_REF}|{cuda_wheel}")
     stage_done("Toplam ComfyUI hazırlığı", start)
 
 

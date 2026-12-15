@@ -53,8 +53,9 @@ def test_cuda_wheel_supports_12_4_driver_branch(monkeypatch):
     installer, _ = _installer(monkeypatch)
 
     assert installer._torch_cuda_wheel("550.127.05") == "cu126"
-    assert installer._torch_cuda_wheel("570.124.06") == "cu126"
+    assert installer._torch_cuda_wheel("570.124.06") == "cu128"
     assert installer._torch_cuda_wheel("580.82.07") == "cu130"
+    assert installer._torch_cuda_wheel("620.70.10") == "cu130"
 
 
 def _comfy_kitchen_tree(tmp_path):
