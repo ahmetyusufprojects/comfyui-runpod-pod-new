@@ -171,12 +171,29 @@ with tempfile.TemporaryDirectory(prefix="pod-setup-test-") as temporary:
         if len(attempts) < 3:
             raise RuntimeError('synthetic transfer failure')
         package.write_bytes(b'complete-package')
-    with patch.object(pod_setup, '_command', side_effect=fake_package_command):
+    with patch.object(pod_setup, '_command', side_effect=fake_package_command), \
+         patch.object(pod_setup.shutil, 'which', lambda _name: None):
         pod_setup._download_llama_package(package, release_name, expected, threading.Event())
     assert len(attempts) == 3 and '--continue-at' in attempts[0]
     assert '--continue-at' not in attempts[1] and 'Accept: application/octet-stream' in attempts[2]
     with patch.object(pod_setup, '_command', side_effect=AssertionError('valid package should be reused')):
         pod_setup._download_llama_package(package, release_name, expected, threading.Event())
+
+    # Segmented aria2c is preferred when installed; a failed attempt falls
+    # through to the next source without dropping back to single-connection curl.
+    package.write_bytes(b'partial')
+    aria_attempts = []
+    def fake_aria_command(args, label, **kwargs):
+        aria_attempts.append(args)
+        if len(aria_attempts) < 2:
+            raise RuntimeError('synthetic transfer failure')
+        package.write_bytes(b'complete-package')
+    with patch.object(pod_setup, '_command', side_effect=fake_aria_command), \
+         patch.object(pod_setup.shutil, 'which', lambda name: '/usr/bin/aria2c'):
+        pod_setup._download_llama_package(package, release_name, expected, threading.Event())
+    assert len(aria_attempts) == 2
+    assert all(args[0] == 'aria2c' and '-x16' in args
+               and '--checksum=sha-256=' + expected in args for args in aria_attempts)
 
     # CUDA discovery must preserve the real diagnostic instead of turning every
     # failure into an unexplained empty result.

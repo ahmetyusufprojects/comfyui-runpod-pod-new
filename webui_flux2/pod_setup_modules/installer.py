@@ -948,13 +948,22 @@ def _record_llama_cuda_scan(output):
 
 
 def _download_llama_package(archive, name, expected, cancel, group="llama"):
-    """Resume first; retry from scratch and then use GitHub's asset API."""
+    """Segmented resume first; then retry with curl and GitHub's asset API.
+
+    GitHub's release CDN throttles a single connection to well under 1 MiB/s
+    from RunPod hosts while parallel range requests are served at full speed,
+    so aria2c is preferred whenever it is installed. LLAMA_DOWNLOAD_MIRROR
+    may point at a faster copy of the release files.
+    """
+    sizes = getattr(_ctx, "LLAMA_RELEASE_SIZES", None) or {}
+    total = sizes.get(name) or _ctx.LLAMA_RELEASE_ASSETS[name]
+
     def valid():
         if not archive.is_file() or not archive.stat().st_size:
             return False
         size = archive.stat().st_size
         _ctx._progress(group, "llama-server paketi doğrulanıyor", name=name,
-                  downloaded=size, total=_ctx.LLAMA_RELEASE_ASSETS[name])
+                  downloaded=size, total=total)
         with archive.open('rb') as stream:
             return _ctx.hashlib.file_digest(stream, 'sha256').hexdigest() == expected
 
@@ -963,8 +972,35 @@ def _download_llama_package(archive, name, expected, cancel, group="llama"):
     direct = f"https://github.com/ggml-org/llama.cpp/releases/download/{_ctx.LLAMA_TAG}/{name}"
     asset = _ctx.LLAMA_RELEASE_ASSETS[name]
     api = f"https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/{asset}"
+    mirror = (_bundle_env("LLAMA_DOWNLOAD_MIRROR") or "").rstrip("/")
+    mirrors = [f"{mirror}/{name}"] if mirror else []
+    progress = {"group": group, "name": name, "path": str(archive),
+                "total": total, "stage": "llama-server paketi indiriliyor"}
     last_error = None
-    for source, resume in ((direct, True), (direct, False), (api, False)):
+    if _ctx.shutil.which("aria2c"):
+        for source in mirrors + [direct]:
+            cmd = ["aria2c", "-x16", "-s16", "-k8M", "--continue=true",
+                   "--max-tries=6", "--retry-wait=5", "--timeout=30",
+                   "--connect-timeout=15", "--file-allocation=none",
+                   "--auto-file-renaming=false", "--allow-overwrite=false",
+                   "--checksum=sha-256=" + expected,
+                   "-d", str(archive.parent), "-o", archive.name, source]
+            try:
+                _ctx._command(cmd, "llama-server paketi", cancel=cancel, progress=progress)
+            except _ctx.DownloadCancelled:
+                raise
+            except (OSError, RuntimeError) as exc:
+                last_error = str(exc)
+            else:
+                if valid():
+                    return
+                last_error = "İndirilen paketin bütünlüğü doğrulanamadı."
+                archive.unlink(missing_ok=True)
+                _ctx.Path(str(archive) + ".aria2").unlink(missing_ok=True)
+            with (_ctx.ROOT / "setup.log").open("a", encoding="utf-8") as log:
+                log.write("[llama] aria2 indirmesi başarısız: %s\n" % last_error)
+    attempts = [(url, True) for url in mirrors] + [(direct, True), (direct, False), (api, False)]
+    for source, resume in attempts:
         if not resume:
             archive.unlink(missing_ok=True)
         cmd = ["curl", "--fail", "--location", "--retry", "3", "--retry-all-errors",
@@ -976,10 +1012,7 @@ def _download_llama_package(archive, name, expected, cancel, group="llama"):
                         "--header", "User-Agent: RunPod-WebUI"])
         cmd.append(source)
         try:
-            _ctx._command(cmd, "llama-server paketi", cancel=cancel,
-                     progress={"group": group, "name": name, "path": str(archive),
-                               "total": _ctx.LLAMA_RELEASE_ASSETS[name],
-                               "stage": "llama-server paketi indiriliyor"})
+            _ctx._command(cmd, "llama-server paketi", cancel=cancel, progress=progress)
         except _ctx.DownloadCancelled:
             raise
         except (OSError, RuntimeError) as exc:

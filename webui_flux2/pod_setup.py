@@ -42,6 +42,10 @@ LLAMA_RELEASE_ASSETS = {
     f"llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz": 713618516,
     f"cudart-llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz": 713613150,
 }
+LLAMA_RELEASE_SIZES = {
+    f"llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz": 188604632,
+    f"cudart-llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz": 594371087,
+}
 _lock = threading.Lock()
 _queue = []
 _active = None
