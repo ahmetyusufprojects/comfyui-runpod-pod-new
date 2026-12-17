@@ -179,8 +179,8 @@ with tempfile.TemporaryDirectory(prefix="pod-setup-test-") as temporary:
     with patch.object(pod_setup, '_command', side_effect=AssertionError('valid package should be reused')):
         pod_setup._download_llama_package(package, release_name, expected, threading.Event())
 
-    # Segmented aria2c is preferred when installed; a failed attempt falls
-    # through to the next source without dropping back to single-connection curl.
+    # Segmented aria2c is preferred when installed (mirror first when set);
+    # a failed attempt moves to the next source before curl is considered.
     package.write_bytes(b'partial')
     aria_attempts = []
     def fake_aria_command(args, label, **kwargs):
@@ -188,12 +188,15 @@ with tempfile.TemporaryDirectory(prefix="pod-setup-test-") as temporary:
         if len(aria_attempts) < 2:
             raise RuntimeError('synthetic transfer failure')
         package.write_bytes(b'complete-package')
+    mirror_env = {'LLAMA_DOWNLOAD_MIRROR': 'https://mirror.invalid/b12128'}
     with patch.object(pod_setup, '_command', side_effect=fake_aria_command), \
-         patch.object(pod_setup.shutil, 'which', lambda name: '/usr/bin/aria2c'):
+         patch.object(pod_setup.shutil, 'which', lambda name: '/usr/bin/aria2c'), \
+         patch.dict(pod_setup.os.environ, mirror_env):
         pod_setup._download_llama_package(package, release_name, expected, threading.Event())
     assert len(aria_attempts) == 2
     assert all(args[0] == 'aria2c' and '-x16' in args
                and '--checksum=sha-256=' + expected in args for args in aria_attempts)
+    assert 'https://mirror.invalid/b12128/' + release_name in aria_attempts[0]
 
     # CUDA discovery must preserve the real diagnostic instead of turning every
     # failure into an unexplained empty result.
