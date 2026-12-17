@@ -1260,10 +1260,19 @@ def _llm_kuyruk_isini_calistir(job):
                 ham_mesajlar = req.get("mesajlar") or []
                 temiz_mesajlar = []
                 if isinstance(ham_mesajlar, list):
-                    for m in ham_mesajlar:
+                    for sira, m in enumerate(ham_mesajlar):
                         if not isinstance(m, dict):
                             continue
                         rol = m.get("role")
+                        # Bastaki tek system mesajı aşama talimatıdır (prompt
+                        # stüdyosu hattı); aynen geçilir, diğerleri elenir.
+                        if rol == "system" and sira == 0 \
+                                and isinstance(m.get("content"), str) \
+                                and m["content"].strip():
+                            temiz_mesajlar.append(
+                                {"role": "system",
+                                 "content": m["content"].strip()[:6000]})
+                            continue
                         if rol not in ("user", "assistant"):
                             continue
                         icerik = m.get("content")
@@ -1326,10 +1335,13 @@ def _llm_kuyruk_isini_calistir(job):
             olcum["yanit"] = yanit
             olcum["sohbet_id"] = sohbet_id
             job["sonuc"] = olcum
-            try:
-                _sohbet_kaydet(sahip, temiz_mesajlar, yanit, olcum, req.get("baslik"), req.get("sohbet_id"))
-            except Exception:
-                pass
+            # System talimatli asamalar (prompt studosu) sohbet gecmisine
+            # karisma yazmaz; yalniz gercek sohbet turleri kaydedilir.
+            if not (temiz_mesajlar and temiz_mesajlar[0].get("role") == "system"):
+                try:
+                    _sohbet_kaydet(sahip, temiz_mesajlar, yanit, olcum, req.get("baslik"), req.get("sohbet_id"))
+                except Exception:
+                    pass
         if job.get("_prompt_destek_devam"):
             job["ilerleme"] = {"calisan": "AI prompt hazır · görsel üretime geçiliyor",
                                "oran": 0.18}

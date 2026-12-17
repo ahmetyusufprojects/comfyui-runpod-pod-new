@@ -1131,9 +1131,17 @@ def sohbet_et(mesajlar, yaraticilik=0.7, max_tokens=None, parca_geri=None,
             yaraticilik = 0.7
         _son_yukleme_ms = baslat(gpu_hazirla=gpu_hazirla, iptal=cancel)
         _son_kullanim_guncelle()
-        gecmis = [{"role": "system", "content": SOHBET_SISTEM_PROMPTU}]
         if not isinstance(mesajlar, list):
             mesajlar = []
+        # Istemci bastaki tek system mesajiyla kendi talimatini gonderebilir
+        # (prompt studosu asamalari); verilirse varsayilan sohbet sistemi
+        # yerine gecer. Diger system mesajlari asagida elenir.
+        istemci_sistemi = ""
+        if mesajlar and isinstance(mesajlar[0], dict) \
+                and str(mesajlar[0].get("role") or "").strip() == "system" \
+                and isinstance(mesajlar[0].get("content"), str):
+            istemci_sistemi = mesajlar[0]["content"].strip()[:6000]
+        gecmis = [{"role": "system", "content": istemci_sistemi or SOHBET_SISTEM_PROMPTU}]
         for m in mesajlar:
             try:
                 if not isinstance(m, dict):
