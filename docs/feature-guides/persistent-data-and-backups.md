@@ -7,6 +7,7 @@
 - Volume bağlanmışsa kalıcılık yalnızca `POD_FLEX_PREFIX` ve RunPod Secret olarak sağlanan `POD_FLEX_ENCRYPTION_KEY` birlikte bulunduğunda açılır. Anahtar olmadan uygulama container diskinde geçici çalışır ve volume'e kayıt yazmaz. RunPod template değişkeninde Secret seçicisini kullanın: `{{ RUNPOD_SECRET_POD_FLEX_ENCRYPTION_KEY }}`. Secret değeri komut satırına, loga veya Git'e konmamalıdır. Bakınız [RunPod template secret kullanımı](https://www.runpod.io/blog/building-runpod-templates-part-2-python-api).
 - Volume yoksa uygulama container diskinde ephemeral modda çalışabilir.
 - R2 yedek akışı `r2_backups.py` ve `kasa.py` üzerinden şifreli arşiv biçimi kullanır. R2 kimlik bilgileri secret olarak sağlanmalı, loglanmamalıdır.
+- Şifresiz geri yükleme noktası yalnız kullanıcı istediğinde (Kurulum → Yedekler) oluşturulur: açık kasalar mühürlendikten sonra genel ayarlar ve şifreli kasalar (`.tar.gpg`) şifresiz sıkıştırılmış (`.wuis.tar.zst`) olarak R2'ye gönderilir. Mühürleme sonrası çalışma klasöründe veya kasalar dizininde şifresiz/sembolik/bağlantılı dosya bulunursa arşiv yazılmaz ve gönderim yapılmaz; arşiv listesi gönderimden önce ayrıca doğrulanır. Arşiv hiçbir kullanıcı kasası içeriğini düz metin taşımaz; genel ayar dosyası ve manifest düz metindir. Açılışta gerçek ayar yoksa (Flex ayarı geçerliyse o kullanılır) en son şifresiz nokta çekilir, ayarlar uygulanır ve kayıtlı kurulum sırası başlatılır. Elle geri yükleme de aynı doğrulamayı kullanır.
 
 ## Flex şifreleme sınırı
 

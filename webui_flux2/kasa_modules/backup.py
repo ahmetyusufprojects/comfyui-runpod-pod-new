@@ -3,7 +3,11 @@
 The public kasa module owns shared state and remains the compatibility facade.
 """
 
+from datetime import datetime, timezone
+
 import kasa as _ctx
+
+_GPG_TIMEOUT_SECONDS = 60 * 30
 
 def yedek_uret(kullanici):
     """Create a password-encrypted snapshot of the currently open user vault."""
@@ -437,3 +441,160 @@ def _yedek_ice_aktar_impl(kullanici, sifreli_dosya, parola):
                 _ctx._os.remove(path)
             except OSError:
                 pass
+
+
+def sistem_yedegi_geri_yukleme_noktasi_derle(kok, settings_path, cikti_dosya):
+    """Şifresiz geri yükleme noktası arşivi hazırlar.
+
+    Arşım şifrelenmez (yedek parolası yoktur) ve içerisinde asla
+    şifrelenmemiş bir kullanıcı dosyası bulunamaz. Aksi durumda
+    KasaHatasi fırlatılır ve arşım yazılmaz. İçerik: sistem ayarları,
+    şifreli kasalar (kasalar/*.tar.gpg) ve bir manifest.
+    """
+    kok = _ctx._os.path.abspath(kok)
+    kasalar_dir = _ctx._os.path.join(kok, "kasalar")
+    calisma_dir = _ctx._os.path.join(kok, "calisma")
+
+    # Önce tüm açık kasaları mühürle: açık kasanın çalışma kopyası
+    # şifrelenmemiş kullanıcı verisi içerir ve asla arşime alınamaz.
+    # Mühürlemeden önceki kontrol yarışa açıktır; bu yüzden yasaklı taraması
+    # mühürlemeden SONRA yapılır ve arşiv ancak temizse yazılır.
+    closed = _ctx.hepsini_kapat()
+    if any(not value for value in closed.values()):
+        raise _ctx.KasaHatasi(
+            "Tüm kullanıcı kasaları mühürlenemedi; şifresiz yedek iptal edildi.")
+
+    yasakli = []
+    if _ctx._os.path.isdir(calisma_dir):
+        try:
+            for ad in _ctx._os.listdir(calisma_dir):
+                yasakli.append(_ctx._os.path.join(calisma_dir, ad))
+        except OSError:
+            yasakli.append(calisma_dir + "/ (okunamadı)")
+    if _ctx._os.path.isdir(kasalar_dir):
+        try:
+            for entry in _ctx._os.scandir(kasalar_dir):
+                # Yalnız düzenli, simgesiz .tar.gpg dosyaları arşime girebilir.
+                # Düz .tar, yarım aktarım, dizin veya sembolik bağ: hepsi engel.
+                if entry.is_symlink() or not entry.is_file(follow_symlinks=False) \
+                        or not entry.name.endswith(".tar.gpg"):
+                    yasakli.append(_ctx._os.path.join(kasalar_dir, entry.name))
+        except OSError:
+            yasakli.append(kasalar_dir + "/ (okunamadı)")
+    if yasakli:
+        raise _ctx.KasaHatasi(
+            "Şifrelenmemiş kullanıcı dosyası tespit edildi; yedek gönderilemez: "
+            + ", ".join(_ctx._os.path.basename(y) for y in yasakli[:8]))
+
+    kok_payload = _ctx._tempfile.mkdtemp(prefix="webui-restore-point-")
+    payload = _ctx._os.path.join(kok_payload, "payload")
+    settings_copy = _ctx._os.path.join(payload, "global-settings")
+    kasalar_copy = _ctx._os.path.join(payload, "kasalar")
+    _ctx._os.makedirs(settings_copy, exist_ok=True)
+    _ctx._os.makedirs(kasalar_copy, exist_ok=True)
+
+    try:
+        settings_parent = _ctx._os.path.dirname(str(settings_path or ""))
+        pattern = _ctx._re.compile(
+            r"system-settings(?:-\d{19}-[a-f0-9]{16}-[a-f0-9]{64})?\.json$")
+        version_pattern = _ctx._re.compile(
+            r"system-settings-(\d{19})-[a-f0-9]{16}-([a-f0-9]{64})\.json$")
+        kopyalanan_ayarlar = []
+        if settings_parent and _ctx._os.path.isdir(settings_parent):
+            for entry in _ctx._os.scandir(settings_parent):
+                if pattern.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+                    _ctx._shutil.copy2(entry.path,
+                                       _ctx._os.path.join(settings_copy, entry.name))
+                    kopyalanan_ayarlar.append(entry.name)
+        if not kopyalanan_ayarlar:
+            raise _ctx.KasaHatasi(
+                "Genel kurulum ayarları bulunamadı; şifresiz yedek oluşturulamaz.")
+
+        # Manifest sırası için okunan ayar: düz dosya varsa o, yoksa özeti
+        # dosya adıyla eşleşen en yeni sürümlü kopya (üretim biçimi budur).
+        download_order = []
+        model_instances = None
+        adaylar = []
+        for ad in kopyalanan_ayarlar:
+            eslesme = version_pattern.fullmatch(ad)
+            if ad == "system-settings.json":
+                adaylar.append((2, "", ad))
+            elif eslesme:
+                adaylar.append((1, eslesme.group(1), ad))
+        for _, _, ad in sorted(adaylar, reverse=True):
+            try:
+                with open(_ctx._os.path.join(settings_copy, ad), "rb") as stream:
+                    icerik = stream.read()
+                eslesme = version_pattern.fullmatch(ad)
+                if eslesme and _ctx._hashlib.sha256(icerik).hexdigest() != eslesme.group(2):
+                    continue
+                settings = _ctx._json.loads(icerik.decode("utf-8"))
+            except (OSError, ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(settings, dict) and settings.get("schema") == 1:
+                download_order = [g for g in (settings.get("default_download_order") or [])
+                                  if isinstance(g, str)]
+                model_instances = settings.get("model_instances")
+                break
+
+        if _ctx._os.path.isdir(kasalar_dir):
+            for entry in sorted(_ctx._os.scandir(kasalar_dir), key=lambda e: e.name):
+                if entry.name.endswith(".tar.gpg") \
+                        and entry.is_file(follow_symlinks=False):
+                    _ctx._shutil.copy2(
+                        entry.path,
+                        _ctx._os.path.join(kasalar_copy, entry.name))
+
+        manifest = {
+            "version": 1,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "format": "tar.zst",
+            "encryption": "none",
+            "backup_password_required": False,
+            "download_order": download_order,
+            "model_instances": model_instances,
+            "kasalar": sorted(ad for ad in _ctx._os.listdir(kasalar_copy)
+                              if ad.endswith(".tar.gpg")),
+        }
+        with open(_ctx._os.path.join(payload, "manifest.json"),
+                  "w", encoding="utf-8") as stream:
+            _ctx._json.dump(manifest, stream, ensure_ascii=False, indent=2)
+
+        if _ctx._os.path.exists(cikti_dosya):
+            try:
+                _ctx._os.remove(cikti_dosya)
+            except OSError:
+                pass
+        komut = ["tar", "--use-compress-program=zstd", "-cf", cikti_dosya,
+                 "-C", kok_payload, "payload"]
+        sonuc = _ctx._sp.run(
+            komut, stdout=_ctx._sp.DEVNULL, stderr=_ctx._sp.PIPE,
+            timeout=_GPG_TIMEOUT_SECONDS, check=False)
+        if sonuc.returncode != 0 or not _ctx._os.path.isfile(cikti_dosya):
+            raise _ctx.KasaHatasi(
+                "Şifresiz geri yükleme noktası arşivi oluşturulamadı.")
+        # Son kapı: arşiv listesinde izinli üyeler dışında hiçbir şey olmamalı.
+        liste = _ctx._sp.run(
+            ["tar", "--use-compress-program=zstd", "-tf", cikti_dosya],
+            stdout=_ctx._sp.PIPE, stderr=_ctx._sp.DEVNULL,
+            text=True, timeout=120, check=False)
+        uyeler = [s.strip().rstrip("/") for s in liste.stdout.splitlines() if s.strip()]
+        izinli_desen = _ctx._re.compile(
+            r"payload/(manifest\.json|global-settings/system-settings"
+            r"(?:-\d{19}-[a-f0-9]{16}-[a-f0-9]{64})?\.json|kasalar/[^/]+\.tar\.gpg)\Z")
+        beklenmedik = [u for u in uyeler
+                       if u not in ("payload", "payload/global-settings", "payload/kasalar")
+                       and not izinli_desen.fullmatch(u)]
+        if liste.returncode != 0 or beklenmedik \
+                or "payload/manifest.json" not in uyeler \
+                or not any(u.startswith("payload/global-settings/system-settings")
+                           for u in uyeler):
+            try:
+                _ctx._os.remove(cikti_dosya)
+            except OSError:
+                pass
+            raise _ctx.KasaHatasi(
+                "Şifresiz geri yükleme noktası doğrulanamadı; arşiv silindi.")
+        return manifest
+    finally:
+        _ctx._shutil.rmtree(kok_payload, ignore_errors=True)

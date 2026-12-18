@@ -246,6 +246,41 @@ def _sistem_yedegi_hazirla(parola, medya_haric=False):
             _kapatma_istegi.clear()
         _system_backup_lock.release()
 
+
+@contextlib.contextmanager
+def _yedekleme_hazirla_sifresiz():
+    """Şifresiz geri yükleme noktası için kuyrukları durdurur ve kasaları mühürler."""
+    if not _system_backup_lock.acquire(blocking=False):
+        raise RuntimeError("Başka bir sistem yedeği işlemi sürüyor.")
+    paused = False
+    try:
+        with _isler_kilit, pod_setup._lock:
+            if (_kuyruk_calismasi or _ceviri_calismasi or _kuyruk or _ceviri_kuyrugu
+                    or pod_setup._active or pod_setup._queue):
+                raise RuntimeError("Yedek öncesinde üretim ve indirme işlerinin bitmesini bekleyin.")
+        with _http_yazma_kosulu:
+            if _kapatma_istegi.is_set():
+                raise RuntimeError("Sistem başka bir kapanış veya güncelleme işlemi yürütüyor.")
+            _kapatma_istegi.set()
+            paused = True
+            if not _http_yazma_kosulu.wait_for(lambda: not _http_yazma_istekleri, timeout=30):
+                _kapatma_istegi.clear()
+                paused = False
+                raise RuntimeError("Önceki kayıt işlemleri tamamlanmadı.")
+        with _isler_kilit, pod_setup._lock:
+            if (_kuyruk_calismasi or _ceviri_calismasi or _kuyruk or _ceviri_kuyrugu
+                    or pod_setup._active or pod_setup._queue):
+                raise RuntimeError("Yedek hazırlanırken yeni bir iş kuyruğa girdi.")
+        closed = kasa.hepsini_kapat()
+        if any(not value for value in closed.values()):
+            raise RuntimeError("Bir veya daha fazla açık kasa mühürlenemedi.")
+        yield
+    finally:
+        if paused:
+            _kapatma_istegi.clear()
+        _system_backup_lock.release()
+
+
 def _app_update_worker():
     global _app_update_state
     try:
@@ -2231,6 +2266,150 @@ class WebUIServer(http.server.ThreadingHTTPServer):
         super().server_close()
 
 
+_GERI_YUKLEME_AYAR_DESENI = re.compile(
+    r"system-settings(?:-\d{19}-[a-f0-9]{16}-[a-f0-9]{64})?\.json\Z")
+_GERI_YUKLEME_SURUM_DESENI = re.compile(
+    r"system-settings-\d{19}-[a-f0-9]{16}-([a-f0-9]{64})\.json\Z")
+_GERI_YUKLEME_UYE_TAVANI = 16 * 1024 * 1024
+
+
+def _geri_yukleme_uyesi_oku(arsiv, uye):
+    """Arşivdeki tek üyeyi tar CLI ile okur (tarfile r:zst her Python'da yok)."""
+    surec = subprocess.Popen(["tar", "--zstd", "-xOf", arsiv, "--", uye],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        veri = surec.stdout.read(_GERI_YUKLEME_UYE_TAVANI + 1)
+        if len(veri) > _GERI_YUKLEME_UYE_TAVANI:
+            surec.kill()
+            raise RuntimeError("Geri yükleme noktası üyesi çok büyük.")
+        if surec.wait(timeout=60) != 0:
+            raise RuntimeError("Geri yükleme noktası üyesi okunamadı.")
+        return veri
+    finally:
+        surec.stdout.close()
+
+
+def _geri_yukleme_ayarlarini_hazirla(arsiv):
+    """Şifresiz arşivi doğrular; (manifest, {ayar adı: içerik}) döndürür.
+
+    Hiçbir dosya yazılmaz; doğrulama bitmeden mevcut ayarlara dokunulmaz.
+    İzinli üyeler dışında üye içeren arşiv reddedilir.
+    """
+    sonuc = subprocess.run(["tar", "--zstd", "-tf", arsiv],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, timeout=120, check=False)
+    if sonuc.returncode != 0:
+        raise RuntimeError("Geri yükleme noktası arşivi açılamadı.")
+    uyeler = []
+    ayar_adlari = []
+    for satir in sonuc.stdout.splitlines():
+        ad = satir.strip()
+        if ad.startswith("./"):
+            ad = ad[2:]
+        ad = ad.rstrip("/")
+        if not ad or ad in ("payload", "payload/global-settings", "payload/kasalar"):
+            continue
+        if ad == "payload/manifest.json":
+            uyeler.append(ad)
+            continue
+        if ad.startswith("payload/global-settings/"):
+            taban = ad[len("payload/global-settings/"):]
+            if "/" not in taban and _GERI_YUKLEME_AYAR_DESENI.fullmatch(taban):
+                uyeler.append(ad)
+                ayar_adlari.append(taban)
+                continue
+        if ad.startswith("payload/kasalar/"):
+            taban = ad[len("payload/kasalar/"):]
+            if "/" not in taban and taban.endswith(".tar.gpg"):
+                uyeler.append(ad)
+                continue
+        raise RuntimeError("Geri yükleme noktasında beklenmedik üye var.")
+    if "payload/manifest.json" not in uyeler or not ayar_adlari:
+        raise RuntimeError("Geri yükleme noktasında ayarlar bulunamadı.")
+    manifest = json.loads(_geri_yukleme_uyesi_oku(
+        arsiv, "payload/manifest.json").decode("utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("encryption") != "none":
+        raise RuntimeError("Geri yükleme noktası biçimi doğrulanamadı.")
+    ayarlar = {}
+    for ad in ayar_adlari:
+        icerik = _geri_yukleme_uyesi_oku(arsiv, "payload/global-settings/" + ad)
+        deger = json.loads(icerik.decode("utf-8"))
+        if not isinstance(deger, dict) or deger.get("schema") != 1:
+            raise RuntimeError("Geri yükleme noktasındaki ayarlar geçersiz.")
+        eslesme = _GERI_YUKLEME_SURUM_DESENI.fullmatch(ad)
+        if eslesme and hashlib.sha256(icerik).hexdigest() != eslesme.group(1):
+            raise RuntimeError("Geri yükleme noktasındaki ayar özeti tutmuyor.")
+        ayarlar[ad] = icerik
+    return manifest, ayarlar
+
+
+def _geri_yukleme_ayarlarini_uygula(arsiv):
+    """Doğrulanmış şifresiz arşivin ayarlarını mevcutların yerine yazar.
+
+    Düz dosya ile sürümlü dosyalar birlikte değiştirilir; çünkü okuyucu
+    sürümlü dosyaları düz dosyadan önce yeğler.
+    """
+    manifest, ayarlar = _geri_yukleme_ayarlarini_hazirla(arsiv)
+    hedef_yol = pod_setup._system_settings_path
+    if hedef_yol is None:
+        raise RuntimeError("Sistem ayarı yolu tanımlı değil.")
+    parent = hedef_yol.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    for entry in list(parent.iterdir()):
+        if _GERI_YUKLEME_AYAR_DESENI.fullmatch(entry.name) \
+                and (entry.is_symlink() or entry.is_file()):
+            entry.unlink()
+    for ad, icerik in ayarlar.items():
+        (parent / ad).write_bytes(icerik)
+    return manifest
+
+
+def _auto_restore_unencrypted_restore_point():
+    """İlk açılışta gerçek ayar yoksa en son şifresiz geri yükleme noktasını
+    indirir, ayarları uygular ve kurulum sırasını devam ettirir.
+
+    Koşul dosya varlığına bakılarak anlaşılamaz: prepare_data() açılışta her
+    zaman varsayılan ayar yazar. Bu yüzden storage.py'nin hazırlıktan önce
+    kaydettiği bayrak kullanılır. Flex ayarı varsa o geçerlidir.
+    """
+    if not RUNPOD_MODE or _startup_error:
+        return
+    if getattr(pod_setup, "_settings_existed_before_prepare", True):
+        return
+    if getattr(pod_setup, "_flex", None) is not None:
+        return
+    try:
+        durum = r2_backups.status(check_connection=False)
+    except Exception:
+        return
+    if not durum.get("configured"):
+        return
+    try:
+        listed = r2_backups.list_restore_points()
+    except Exception:
+        return
+    points = listed.get("restore_points") or []
+    if not points:
+        return
+    latest_id = points[0]["id"]
+    klasor = tempfile.mkdtemp(prefix="webui-otomatik-geri-yukleme-")
+    arsiv = os.path.join(klasor, "geri-yukleme.wuis.tar.zst")
+    try:
+        try:
+            r2_backups.download_restore_point(latest_id, arsiv)
+        except Exception:
+            return
+        _geri_yukleme_ayarlarini_uygula(arsiv)
+        pod_setup.refresh_after_system_import()
+        _system_event("Otomatik şifresiz geri yükleme uygulandı: "
+                      + str(latest_id))
+    except Exception as exc:
+        _system_event("Otomatik şifresiz geri yükleme atlandı: "
+                      + type(exc).__name__)
+    finally:
+        shutil.rmtree(klasor, ignore_errors=True)
+
+
 def _runpod_prepare():
     """Prepare RunPod persistence and services while installer stays available."""
     global _startup_error
@@ -2245,6 +2424,8 @@ def _runpod_prepare():
                 comfy_restart.unlink()
             except Exception as exc:
                 _system_event('ComfyUI yeniden başlatılamadı: ' + type(exc).__name__)
+        if not _startup_error:
+            _auto_restore_unencrypted_restore_point()
     except Exception as exc:
         _startup_error = type(exc).__name__
         detail = " ".join(str(exc).split())

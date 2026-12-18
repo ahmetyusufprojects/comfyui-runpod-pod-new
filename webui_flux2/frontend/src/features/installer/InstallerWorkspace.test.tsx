@@ -28,6 +28,22 @@ function fakeApi(): InstallerApi {
 }
 
 describe("React kurucu alanı", () => {
+  it("aktif indirmede kalan süreyi hız ve bayt ilerlemesine göre gösterir", async () => {
+    const api = fakeApi();
+    api.get = vi.fn(async (path: string) => {
+      if (path === "/api/setup-state") return { hazir: true, parolasiz: true };
+      if (path === "/api/pod-kurulum") return {
+        aktif: "zimage",
+        ilerleme: { stage: "İndiriliyor", file: "model.safetensors", downloaded: 0, total: 2 * 1024 ** 2, rate_mib_s: 2 },
+        gruplar: [{ id: "zimage", ad: "Z-Image", durum: "running" }],
+      };
+      if (path === "/api/system-settings") return { ayarlar: {}, gruplar: [], lora_durum: [], model_families: [], model_instances: [] };
+      return {};
+    }) as unknown as InstallerApi["get"];
+    render(<InstallerWorkspace api={api}/>);
+    expect(await screen.findByText("Tahmini kalan: 1 sn")).toBeInTheDocument();
+  });
+
   it("LoRA listesini yalnızca kurulu görsel model aileleriyle sınırlar", async () => {
     const api = fakeApi();
     api.get = vi.fn(async (path: string) => {

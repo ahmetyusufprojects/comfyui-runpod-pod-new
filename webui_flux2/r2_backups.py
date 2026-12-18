@@ -206,6 +206,113 @@ def delete_backup(object_id):
         raise _safe_error(exc) from exc
 
 
+# Şifresiz geri yükleme noktaları. Bu nesneler R2'de şifreli değildir
+# (yedek parolası yoktur); içeriğinde ise asla şifrelenmemiş bir kullanıcı
+# dosyası bulunamaz. Nesne biçimi şifreli yedeklerden ayrı tutulur.
+RESTORE_PREFIX = "system-restore-points/"
+_RESTORE_OBJECT_ID = re.compile(
+    r"\d{8}T\d{6}Z_[a-f0-9]{32}_[A-Za-z0-9_-]{1,48}\.wuis\.tar\.zst\Z")
+
+
+def _restore_key_for(name):
+    now = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return RESTORE_PREFIX + now + "_" + uuid.uuid4().hex + "_" + _safe_name(name) + ".wuis.tar.zst"
+
+
+def _restore_key_from_id(object_id):
+    if not isinstance(object_id, str) or not _RESTORE_OBJECT_ID.fullmatch(object_id):
+        raise R2Error("Geri yükleme noktası kimliği geçersiz.")
+    return RESTORE_PREFIX + object_id
+
+
+def is_restore_point_id(object_id):
+    return isinstance(object_id, str) and bool(_RESTORE_OBJECT_ID.fullmatch(object_id))
+
+
+def list_restore_points():
+    client, bucket = _client()
+    items = []
+    token = None
+    while True:
+        request = {"Bucket": bucket, "Prefix": RESTORE_PREFIX, "MaxKeys": 1000}
+        if token:
+            request["ContinuationToken"] = token
+        try:
+            response = client.list_objects_v2(**request)
+        except Exception as exc:
+            raise _safe_error(exc) from exc
+        for item in response.get("Contents", []):
+            key = item.get("Key", "")
+            if not key.startswith(RESTORE_PREFIX):
+                continue
+            object_id = key[len(RESTORE_PREFIX):]
+            if not _RESTORE_OBJECT_ID.fullmatch(object_id):
+                continue
+            slug = object_id.split("_", 2)[-1].removesuffix(".wuis.tar.zst")
+            items.append({
+                "id": object_id,
+                "name": slug.replace("_", " ").replace("-", " "),
+                "size": int(item.get("Size", 0)),
+                "modified": item.get("LastModified").isoformat()
+                if item.get("LastModified") else "",
+                "etag": str(item.get("ETag", "")).strip('"'),
+            })
+        truncated = bool(response.get("IsTruncated"))
+        token = response.get("NextContinuationToken")
+        if not truncated or not token:
+            break
+    items.sort(key=lambda item: item["modified"], reverse=True)
+    return {"restore_points": items, "truncated": truncated}
+
+
+def head_restore_point(object_id):
+    client, bucket = _client()
+    key = _restore_key_from_id(object_id)
+    try:
+        response = client.head_object(Bucket=bucket, Key=key)
+    except Exception as exc:
+        raise _safe_error(exc) from exc
+    return {"id": object_id, "size": int(response.get("ContentLength", 0)),
+            "modified": response.get("LastModified").isoformat()
+            if response.get("LastModified") else ""}
+
+
+def upload_restore_point(path, name, callback=None):
+    client, bucket = _client()
+    key = _restore_key_for(name)
+    total = os.path.getsize(path)
+    extra = {"ContentType": "application/zstd",
+             "Metadata": {"original-name": _safe_name(name),
+                          "encrypted": "false"}}
+    try:
+        client.upload_file(path, bucket, key, ExtraArgs=extra,
+                           Callback=callback, Config=_transfer_config())
+    except Exception as exc:
+        raise _safe_error(exc) from exc
+    return {"id": key[len(RESTORE_PREFIX):], "name": _safe_name(name),
+            "size": total, "key": key}
+
+
+def download_restore_point(object_id, path, callback=None):
+    client, bucket = _client()
+    key = _restore_key_from_id(object_id)
+    try:
+        client.download_file(bucket, key, path, Callback=callback,
+                             Config=_transfer_config())
+    except Exception as exc:
+        raise _safe_error(exc) from exc
+    return os.path.getsize(path)
+
+
+def delete_restore_point(object_id):
+    client, bucket = _client()
+    key = _restore_key_from_id(object_id)
+    try:
+        client.delete_object(Bucket=bucket, Key=key)
+    except Exception as exc:
+        raise _safe_error(exc) from exc
+
+
 def _transfer_config():
     try:
         from boto3.s3.transfer import TransferConfig

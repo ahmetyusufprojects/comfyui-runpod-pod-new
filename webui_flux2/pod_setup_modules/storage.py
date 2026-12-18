@@ -60,6 +60,13 @@ def prepare_data(data_root, accounts):
     if (_ctx._flex is not None and not _ctx._system_settings_path.is_file()
             and not _ctx._system_settings_versions()):
         _ctx._flex.restore_settings()
+    # Aşağıdaki açılış yazımı her zaman bir ayar dosyası oluşturur; bu yüzden
+    # "önceden gerçek ayar var mıydı" bilgisi yazımdan önce kaydedilir. Böylece
+    # sunucu, yalnızca ilk açılışta en son şifresiz R2 geri yükleme noktasını
+    # otomatik uygulayabilir (var olan kurulumun ayarı ezilmez).
+    _ctx._settings_existed_before_prepare = bool(
+        _ctx._system_settings_path.is_file()
+        or _ctx._system_settings_versions())
     if not accounts.kurulu_mu() and _ctx.Path(accounts.dosya).exists():
         raise RuntimeError("Kullanıcı kaydı boş veya okunamıyor; yeni hesap oluşturulmadı.")
     # No account is a normal first-run state. The WebUI asks the owner to

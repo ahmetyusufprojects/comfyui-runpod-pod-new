@@ -91,7 +91,7 @@ function switchView(id) {
   document.querySelectorAll('.setup-tabs button').forEach(button=>
     button.classList.toggle('active',button.dataset.view===id));
   if(id==='settingsView') loadSystemSettings();
-  if(id==='backupsView'){ loadVolumeBackups(); loadR2Backups(); }
+  if(id==='backupsView'){ loadVolumeBackups(); loadR2Backups(); loadRestorePoints(); }
 }
 function switchSettingsPane(id) {
   document.querySelectorAll('.settings-pane').forEach(pane=>pane.hidden=pane.id!==id);
@@ -317,6 +317,48 @@ async function loadR2Backups(){
     const note=document.createElement('p');note.className='muted';note.textContent='Bağlantıyı yenileyebilir veya RunPod şablonundaki Secret ayarlarını kontrol edebilirsiniz.';root.append(note);
   }finally{r2ListBusy=false;}
 }
+async function loadRestorePoints(){
+  const root=$('r2RestorePointList');if(!root)return;
+  root.replaceChildren();
+  try{
+    const state=await api('/api/r2-restore-points');
+    if(!state.configured){const note=document.createElement('p');note.className='muted';note.textContent='R2 yapılandırılmamış; şifresiz geri yükleme noktası kullanılamaz.';root.append(note);return;}
+    const items=state.restore_points||[];
+    if(!items.length){const empty=document.createElement('p');empty.className='muted empty-state';empty.textContent='Henüz şifresiz geri yükleme noktası kaydedilmedi.';root.append(empty);return;}
+    for(const item of items){
+      const row=document.createElement('article');row.className='backup-row';
+      const info=document.createElement('div');info.className='backup-row-info';
+      const title=document.createElement('h3');title.textContent=item.name||'Geri yükleme noktası';
+      const meta=document.createElement('p');meta.textContent=`${formatDate(item.modified)} · ${prettySize(item.size)} · şifresiz`;
+      const id=document.createElement('code');id.textContent=item.id;
+      info.append(title,meta,id);
+      const actions=document.createElement('div');actions.className='backup-actions';
+      const restore=document.createElement('button');restore.type='button';restore.textContent='Şifresiz geri yükle';
+      restore.addEventListener('click',async()=>{
+        if(!window.confirm(`“${item.name||'Geri yükleme noktası'}” uygulanırsa genel ayarlar ve kurulum sırası değişecek. Devam edilsin mi?`))return;
+        const status=$('r2RestorePointStatus'),progress=$('r2RestorePointProgress');
+        restore.disabled=true;status.hidden=false;progress.hidden=false;progress.removeAttribute('value');status.textContent='Geri yükleme noktası indiriliyor…';
+        const token=(window.crypto?.randomUUID?.()||`${Date.now()}-${Math.random()}`).replace(/[^a-f0-9]/gi,'').toLowerCase().padEnd(32,'0').slice(0,32);
+        try{
+          await api('/api/r2-restore-point-prepare-restore',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:item.id,token})});
+          await pollR2Job(token,status,progress);
+          const result=await api('/api/r2-restore-point-restore',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token})});
+          progress.value=100;status.textContent=`Geri yükleme noktası uygulandı. Kurulum sırasına ${result.kurulum_sirasi||0} adım eklendi.`;
+        }catch(error){status.textContent='Geri yükleme yapılamadı: '+error.message;restore.disabled=false;}
+      });
+      const remove=document.createElement('button');remove.type='button';remove.textContent='Sil';remove.className='danger-button';
+      remove.addEventListener('click',async()=>{
+        if(!window.confirm(`“${item.name||'Geri yükleme noktası'}” noktasını R2’den kalıcı olarak silmek istiyor musun?`))return;
+        remove.disabled=true;
+        try{await api('/api/r2-restore-point-delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:item.id})});await loadRestorePoints();}
+        catch(error){showError(error.message);remove.disabled=false;}
+      });
+      actions.append(restore,remove);row.append(info,actions);root.append(row);
+    }
+  }catch(error){
+    const note=document.createElement('p');note.className='muted';note.textContent='Geri yükleme noktası listesi alınamadı: '+error.message;root.append(note);
+  }
+}
 function openR2Restore(item){
   selectedR2Backup=item;$('r2RestorePanel').hidden=false;
   $('r2RestoreTitle').textContent=`${item.name||'Sistem yedeği'} · geri yükle`;
@@ -341,6 +383,18 @@ function setSubmitting(form,isSubmitting){
   form.setAttribute('aria-busy',String(isSubmitting));
 }
 $('r2Refresh')?.addEventListener('click',loadR2Backups);
+$('r2RestorePointRefresh')?.addEventListener('click',loadRestorePoints);
+$('r2RestorePointCreate')?.addEventListener('click',async()=>{
+  const button=$('r2RestorePointCreate'),status=$('r2RestorePointStatus'),progress=$('r2RestorePointProgress');
+  if(!window.confirm('Açık kasalar mühürlendikten sonra şifresiz geri yükleme noktası R2’ye gönderilir. İçerisinde şifrelenmemiş kullanıcı dosyası bulunursa gönderim yapılmaz. Şifresiz geri yükleme noktası oluşturulsun mu?'))return;
+  button.disabled=true;status.hidden=false;progress.hidden=false;progress.removeAttribute('value');status.textContent='Kasalar mühürlenip arşiv hazırlanıyor…';
+  try{
+    const started=await api('/api/r2-restore-point-create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:$('r2RestorePointName').value.trim()})});
+    await pollR2Job(started.job_id,status,progress);
+    progress.value=100;status.textContent='Şifresiz geri yükleme noktası R2’ye kaydedildi.';await loadRestorePoints();
+  }catch(error){status.textContent='Geri yükleme noktası oluşturulamadı: '+error.message;}
+  finally{button.disabled=false;}
+});
 $('r2CreateForm')?.addEventListener('submit',async event=>{
   event.preventDefault();
   const form=event.currentTarget,button=form.querySelector('button[type="submit"]');

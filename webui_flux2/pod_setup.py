@@ -61,6 +61,9 @@ _data_lock = None
 _flex = None
 _ready = False
 _system_settings_path = None
+# prepare_data() açılışta varsayılan ayar yazmadan önce gerçek ayar var mıydı?
+# Bilinmiyorsa True (güvenli taraf: otomatik R2 geri yüklemesi atlanır).
+_settings_existed_before_prepare = True
 _storage_mode = "unknown"
 _system_settings_lock = threading.RLock()
 _SYSTEM_SETTINGS_DEFAULT = {

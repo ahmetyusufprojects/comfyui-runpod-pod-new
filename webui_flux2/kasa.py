@@ -122,6 +122,7 @@ from kasa_modules.backup import (
     sistem_yedegi_ice_aktar,
     sistem_yedegi_medya_haric_kasalar,
     sistem_yedegi_uret,
+    sistem_yedegi_geri_yukleme_noktasi_derle,
     yedek_uret,
 )
 yedek_ice_aktar = _profil_gecisi(_yedek_ice_aktar_impl)

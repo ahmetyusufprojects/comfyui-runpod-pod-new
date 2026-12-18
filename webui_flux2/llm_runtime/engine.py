@@ -174,6 +174,12 @@ TOP_K = 40
 REPEAT_PENALTY = 1.05
 MTP_ENABLED = True
 MULTIMODAL_ENABLED = True
+# Bir açılış denemesi MTP ile başarısız olursa oturum boyunca kapalı kalır.
+# Aksi halde model_dogrula() gömülü MTP'yi her denemede geri açar ve
+# baslat() sonsuz yeniden başlatma döngüsüne girer (Qwen27b'de görülen hata).
+_MTP_DEVRE_DISI = False
+# Bozuk/uyumsuz mmproj ana modeli engellemez; çoklu mod oturum boyunca kapanır.
+_MMPROJ_DEVRE_DISI = False
 FLASH_ATTENTION = "on"
 KV_CACHE_TYPE_K = "f16"
 KV_CACHE_TYPE_V = "f16"
@@ -252,22 +258,32 @@ def _dosya_kod(yol, bek):
 
 def model_dogrula():
     global _ACTIVE_MTP_PATH, _ACTIVE_MTP_EMBEDDED
+    global MULTIMODAL_ENABLED, _MMPROJ_DEVRE_DISI
     _refresh_runpod_profiles()
     if RUNPOD_MODE and _ACTIVE_PROFILE in _RUNPOD_PROFILES:
         config = _RUNPOD_PROFILES[_ACTIVE_PROFILE]
         check_files = [("model", MODEL_PATH)]
-        if MULTIMODAL_ENABLED:
+        if MULTIMODAL_ENABLED and MMPROJ_PATH and not _MMPROJ_DEVRE_DISI:
             check_files.append(("mmproj", MMPROJ_PATH))
         for key, path in check_files:
             size, digest = config.get(key + "_size"), config.get(key + "_sha256")
-            if size and digest:
-                _dosya_kod(path, (size, digest))
-            elif not os.path.isfile(path):
-                raise LLMHatasi(os.path.basename(path) + " bulunamadı", "model")
+            try:
+                if size and digest:
+                    _dosya_kod(path, (size, digest))
+                elif not os.path.isfile(path):
+                    raise LLMHatasi(os.path.basename(path) + " bulunamadı", "model")
+            except LLMHatasi:
+                if key != "mmproj":
+                    raise
+                # Bozuk mmproj görsel girişi kapatır; ana (metin) model yine de açılır.
+                _llm_dbg("mmproj doğrulanamadı; çoklu mod kapatılıyor")
+                _MMPROJ_DEVRE_DISI = True
+                MULTIMODAL_ENABLED = False
         _ACTIVE_MTP_PATH = None
-        _ACTIVE_MTP_EMBEDDED = bool(config.get("mtp_embedded"))
+        _ACTIVE_MTP_EMBEDDED = bool(config.get("mtp_embedded")) \
+            and MTP_ENABLED and not _MTP_DEVRE_DISI
         mtp = config.get("mtp")
-        if MTP_ENABLED and mtp and os.path.isfile(mtp):
+        if MTP_ENABLED and not _MTP_DEVRE_DISI and mtp and os.path.isfile(mtp):
             try:
                 if config.get("mtp_size") and config.get("mtp_sha256"):
                     _dosya_kod(mtp, (config["mtp_size"], config["mtp_sha256"]))
@@ -301,6 +317,7 @@ def model_ayarla(profile):
     global MODEL_PATH, MMPROJ_PATH, MODEL_BEYIT, MMPROJ_BEYIT
     global MODEL_KOD, MMPROJ_KOD, GPU_DEVICE, GPU_KATMAN, CTX
     global _ACTIVE_PROFILE, _ACTIVE_MTP_PATH, _ACTIVE_MTP_EMBEDDED, MULTIMODAL_ENABLED
+    global _MTP_DEVRE_DISI, _MMPROJ_DEVRE_DISI
     _refresh_runpod_profiles()
     if not RUNPOD_MODE:
         if profile not in (None, "llama"):
@@ -314,6 +331,11 @@ def model_ayarla(profile):
     MMPROJ_BEYIT, MMPROJ_KOD = config.get("mmproj_size"), config.get("mmproj_sha256")
     GPU_DEVICE, GPU_KATMAN = config["gpu_device"], str(config["gpu_layers"])
     CTX = int(config.get("context") or 8192)
+    if _ACTIVE_PROFILE != profile:
+        # Yalnız gerçek profil değişiminde sıfırlanır; sunucu her işte aynı
+        # profili yeniden seçtiği için devre-dışı bayrakları işler arası korunur.
+        _MTP_DEVRE_DISI = False
+        _MMPROJ_DEVRE_DISI = False
     _ACTIVE_PROFILE = profile
     _ACTIVE_MTP_PATH = None
     _ACTIVE_MTP_EMBEDDED = bool(config.get("mtp_embedded"))
@@ -399,7 +421,7 @@ def ayarlarini_uygula(settings, profile=None):
     REPEAT_PENALTY = max(0.8, min(2.0, float(tuning.get("repeat_penalty", defaults["repeat_penalty"]))))
     MTP_ENABLED = tuning.get("use_mtp", defaults["use_mtp"]) is not False
     wants_multimodal = tuning.get("multimodal", defaults["multimodal"]) is not False
-    MULTIMODAL_ENABLED = wants_multimodal and (
+    MULTIMODAL_ENABLED = wants_multimodal and not _MMPROJ_DEVRE_DISI and (
         not RUNPOD_MODE or os.path.isfile(MMPROJ_PATH))
     FLASH_ATTENTION = tuning.get("flash_attn", "on")
     KV_CACHE_TYPE_K = tuning.get("cache_type_k", "f16")
@@ -749,6 +771,8 @@ def baslat(*, gpu_hazirla=None, iptal=None):
     """Sunucuyu hazirlar. Donus: bu cagrida gecen yukleme ms (0 = zaten hazir)."""
     global _calisan_ctx, _linux_process, _calisan_profile
     global _ACTIVE_MTP_PATH, _ACTIVE_MTP_EMBEDDED
+    global MMPROJ_PATH, MULTIMODAL_ENABLED
+    global _MTP_DEVRE_DISI, _MMPROJ_DEVRE_DISI
     global _calisan_signature
     baslama = time.monotonic()
     _llm_dbg("baslat_basla")
@@ -888,12 +912,20 @@ def baslat(*, gpu_hazirla=None, iptal=None):
         durdur()
         raise LLMHatasi("İş durduruldu", "iptal")
     if sure is None:
-        if _ACTIVE_MTP_PATH or _ACTIVE_MTP_EMBEDDED:
+        if MTP_ENABLED and not _MTP_DEVRE_DISI and (_ACTIVE_MTP_PATH or _ACTIVE_MTP_EMBEDDED):
             _llm_dbg("MTP ile model başlayamadı; MTP olmadan tekrar deneniyor")
+            _MTP_DEVRE_DISI = True
             _ACTIVE_MTP_PATH = None
             _ACTIVE_MTP_EMBEDDED = False
             durdur()
-            return baslat(gpu_hazirla=gpu_hazirla)
+            return baslat(gpu_hazirla=gpu_hazirla, iptal=iptal)
+        if not _MMPROJ_DEVRE_DISI and MULTIMODAL_ENABLED and MMPROJ_PATH:
+            _llm_dbg("Çoklu modla başlayamadı; mmproj olmadan tekrar deneniyor")
+            _MMPROJ_DEVRE_DISI = True
+            MMPROJ_PATH = ""
+            MULTIMODAL_ENABLED = False
+            durdur()
+            return baslat(gpu_hazirla=gpu_hazirla, iptal=iptal)
         if surec.poll() is not None:
             satirlar = _log_sonu(50)
             raise LLMHatasi("llama-server başlamadı:\n" + "\n".join(satirlar),
@@ -916,7 +948,8 @@ def _dosyalari_isit():
     atar; o yuzden "yakin zamanda kapandi" varmi guvenli degildir, her
     baslatmadan once her zaman isitilir (~2-3 sn)."""
     baslama = time.monotonic()
-    for yol in (MODEL_PATH, _aktif_mmproj()[0]):
+    yollar = (MODEL_PATH, _aktif_mmproj()[0]) if MULTIMODAL_ENABLED else (MODEL_PATH,)
+    for yol in yollar:
         try:
             with open(yol, "rb") as f:
                 blok = bytearray(_ISITMA_OKUMA)

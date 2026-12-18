@@ -165,6 +165,24 @@ def handle_setup_get(self, parsed, runtime):
             return
         _send_backup_stream(self, item, object_id)
         return
+    if parsed.path == '/api/r2-restore-points':
+        if not self._setup_yetkili():
+            return
+        try:
+            durum = runtime.r2_backups.status(check_connection=False)
+            state = {'configured': durum.get('configured', False),
+                     'connected': durum.get('connected', False),
+                     'bucket': durum.get('bucket'),
+                     'restore_points': [],
+                     'error': ''}
+            state.update(runtime.r2_backups.list_restore_points())
+        except runtime.r2_backups.R2Error as exc:
+            configured = bool(runtime.os.environ.get('R2_ENDPOINT') or runtime.os.environ.get('R2_ACCOUNT_ID')) and bool(runtime.os.environ.get('R2_ACCESS_KEY_ID')) and bool(runtime.os.environ.get('R2_SECRET_ACCESS_KEY'))
+            state = {'configured': configured, 'connected': False,
+                     'bucket': runtime.os.environ.get('R2_BUCKET', 'moody-webui-backups'),
+                     'restore_points': [], 'error': str(exc)[:240]}
+        self._send(200, runtime.json.dumps(state, ensure_ascii=False))
+        return
     if parsed.path == '/api/volume-backups':
         if not self._setup_yetkili():
             return
@@ -388,6 +406,126 @@ def handle_setup_post(self, parsed, runtime):
             runtime.r2_backups.delete_backup(object_id)
             self._send(200, '{"deleted":true}')
         except runtime.r2_backups.R2Error as exc:
+            self._send(400, runtime.json.dumps({'hata': str(exc)[:240]}, ensure_ascii=False))
+        return
+    if parsed.path == '/api/r2-restore-point-create':
+        if not self._setup_yetkili():
+            return
+        request = self._json_oku()
+        if '__hata__' in request:
+            self._send(400, runtime.json.dumps({'hata': request['__hata__']}, ensure_ascii=False))
+            return
+        name = str(request.get('name') or 'webui-geri-yukleme').strip()[:80] or 'webui-geri-yukleme'
+        token = runtime.uuid.uuid4().hex
+
+        def create_restore_point():
+            staged = None
+            sonuc = None
+            try:
+                with runtime._yedekleme_hazirla_sifresiz():
+                    fd, staged = runtime.tempfile.mkstemp(
+                        prefix='webui-restore-point-', suffix='.tar.zst')
+                    runtime.os.close(fd)
+                    runtime.os.remove(staged)
+                    manifest = runtime.kasa.sistem_yedegi_geri_yukleme_noktasi_derle(
+                        runtime.DATA_ROOT, runtime.pod_setup._system_settings_path, staged)
+                    total = runtime.os.path.getsize(staged)
+                    runtime._backup_progress_set(token, status='running',
+                                                 stage='R2 deposuna yükleniyor', bytes=0, total=total, error='')
+                    result = runtime.r2_backups.upload_restore_point(
+                        staged, name, runtime._r2_progress_callback(
+                            token, 'R2 deposuna yükleniyor', total))
+                    sonuc = {'id': result['id'], 'name': result['name'],
+                             'size': result['size'], 'manifest': manifest}
+            finally:
+                if staged:
+                    try:
+                        runtime.os.remove(staged)
+                    except OSError:
+                        pass
+            return sonuc
+        try:
+            runtime._r2_start_job(token, create_restore_point,
+                                  "Şifresiz geri yükleme noktası R2'ye kaydedildi")
+        except Exception as exc:
+            self._send(503, runtime.json.dumps({'hata': str(exc)[:240]}, ensure_ascii=False))
+            return
+        self._send(202, runtime.json.dumps({'job_id': token}, ensure_ascii=False))
+        return
+    if parsed.path == '/api/r2-restore-point-delete':
+        if not self._setup_yetkili():
+            return
+        request = self._json_oku()
+        try:
+            object_id = request.get('id')
+            if not runtime.r2_backups.is_restore_point_id(object_id):
+                raise runtime.r2_backups.R2Error('Geri yükleme noktası kimliği geçersiz.')
+            runtime.r2_backups.delete_restore_point(object_id)
+            self._send(200, '{"deleted":true}')
+        except runtime.r2_backups.R2Error as exc:
+            self._send(400, runtime.json.dumps({'hata': str(exc)[:240]}, ensure_ascii=False))
+        return
+    if parsed.path == '/api/r2-restore-point-prepare-restore':
+        if not self._setup_yetkili():
+            return
+        request = self._json_oku()
+        object_id = request.get('id')
+        if not runtime.r2_backups.is_restore_point_id(object_id):
+            self._send(400, '{"hata":"Geri yükleme noktası kimliği geçersiz."}')
+            return
+        token = request.get('token') or runtime.uuid.uuid4().hex
+        if not runtime._backup_upload_path(token):
+            self._send(400, '{"hata":"Yedek oturumu geçersiz."}')
+            return
+
+        def prepare_restore():
+            destination = runtime._backup_upload_path(token)
+            runtime.os.makedirs(runtime._BACKUP_UPLOAD_DIR, mode=448, exist_ok=True)
+            if runtime.os.path.isfile(destination):
+                size = runtime.os.path.getsize(destination)
+                return {'size': size, 'reused': True}
+            meta = runtime.r2_backups.head_restore_point(object_id)
+            total = meta['size']
+            if total <= 0 or total > 100 * 1024 * 1024 * 1024:
+                raise RuntimeError('Geri yükleme noktası boş veya 100 GiB sınırını aşıyor.')
+            if runtime.shutil.disk_usage(runtime._BACKUP_UPLOAD_DIR).free < total + 256 * 1024 * 1024:
+                raise RuntimeError('Geri yükleme noktasını indirmek için geçici diskte yeterli boş alan yok.')
+            partial = destination + '.uploading'
+            runtime._backup_progress_set(token, status='running',
+                                         stage="R2'den geri yükleme noktası indiriliyor", bytes=0, total=total, error='')
+            try:
+                size = runtime.r2_backups.download_restore_point(object_id, partial,
+                                                                 runtime._r2_progress_callback(token, "R2'den geri yükleme noktası indiriliyor", total))
+                runtime.os.replace(partial, destination)
+            except Exception:
+                try:
+                    runtime.os.remove(partial)
+                except OSError:
+                    pass
+                raise
+            return {'size': size, 'reused': False}
+        runtime._r2_start_job(token, prepare_restore,
+                              'Şifresiz geri yükleme noktası indirildi; geri yüklenebilir')
+        self._send(202, runtime.json.dumps({'token': token}, ensure_ascii=False))
+        return
+    if parsed.path == '/api/r2-restore-point-restore':
+        if not self._setup_yetkili():
+            return
+        request = self._json_oku()
+        token = request.get('token')
+        if not token or not runtime._backup_upload_path(token):
+            self._send(400, '{"hata":"Geri yükleme oturumu bulunamadı."}')
+            return
+        destination = runtime._backup_upload_path(token)
+        if not runtime.os.path.isfile(destination):
+            self._send(404, '{"hata":"Geri yükleme noktası dosyası bulunamadı."}')
+            return
+        try:
+            runtime._geri_yukleme_ayarlarini_uygula(destination)
+            merged = runtime.pod_setup.refresh_after_system_import()
+            self._send(200, runtime.json.dumps({'geriyuklendi': True,
+                                                'kurulum_sirasi': merged.get('queued_after_restore', 0)}, ensure_ascii=False))
+        except (runtime.kasa.KasaHatasi, OSError, RuntimeError, ValueError) as exc:
             self._send(400, runtime.json.dumps({'hata': str(exc)[:240]}, ensure_ascii=False))
         return
     if parsed.path == '/api/volume-backups/create':

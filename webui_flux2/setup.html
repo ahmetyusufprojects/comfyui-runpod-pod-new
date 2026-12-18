@@ -132,6 +132,17 @@
           <div id="r2RestoreStatus" class="task-status" role="status" hidden></div>
           <progress id="r2RestoreProgress" max="100" value="0" hidden></progress>
         </section>
+        <section class="panel backup-list-card">
+          <div class="section-title"><div><p class="eyebrow">ŞİFRESİZ GERİ YÜKLEME NOKTASI</p><h2>R2 geri yükleme noktaları</h2></div><button id="r2RestorePointRefresh" class="quiet" type="button">Listeyi yenile</button></div>
+          <p class="muted">Yalnızca sen istediğinde oluşturulur: açık kasalar mühürlendikten sonra genel ayarlar ve şifreli kasalar şifresiz sıkıştırılarak R2’ye gönderilir. İçerisinde şifrelenmemiş kullanıcı dosyası bulunursa gönderim yapılmaz. Açılışta en son nokta otomatik çekilir ve kurulum sırası ondan başlatılır.</p>
+          <div class="stack-form">
+            <label>Geri yükleme noktası adı<input id="r2RestorePointName" maxlength="80" value="webui-geri-yukleme"></label>
+            <button id="r2RestorePointCreate" type="button">Şifresiz geri yükleme noktası oluştur</button>
+          </div>
+          <div id="r2RestorePointStatus" class="task-status" role="status" hidden></div>
+          <progress id="r2RestorePointProgress" max="100" value="0" hidden></progress>
+          <div id="r2RestorePointList" class="backup-list"><p class="muted">Yedek listesi yükleniyor…</p></div>
+        </section>
         <details class="panel local-backup">
           <summary>Dosyaya dışa aktar veya bilgisayardan geri yükle</summary>
           <p class="muted">Bu seçenek R2 kullanmadan doğrudan şifreli yedek dosyası indirir veya seçtiğin dosyayı geri yükler.</p>
